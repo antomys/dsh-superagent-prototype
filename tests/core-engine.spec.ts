@@ -1103,7 +1103,11 @@ describe('ticket commands', () => {
     expect(close('pr-10', 'merged', '2026-09-23T00:00:01Z')).toEqual([ticketId])
     expect(h.repo.tickets.get(ticketId)).toMatchObject({ ended: { by: 'executor', outcome: 'merged', at: '2026-09-23T00:00:01.000Z' } })
     expect(close('pr-10', 'merged', '2026-09-23T00:00:01Z')).toEqual([])
-    expect(() => h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-11' }, true)).toThrow(new UserError('ticketEnded'))
+    // Bound after it ended, it only subscribes, so a person's message there resumes it; it does not follow the thread.
+    h.engine.bindThread(ticketId, { source: 'gh', id: 'pr-11' }, true)
+    expect(h.repo.threads.get('gh:pr-11')!.subscriptions).toEqual([ticketId])
+    expect(h.repo.tickets.get(ticketId)!.follows!.map(item => item.thread)).toEqual(['gh:pr-9', 'gh:pr-10'])
+    expect(h.repo.tickets.get(ticketId)).toMatchObject({ ended: { outcome: 'merged' } })
     // A ticket retried after its PR closed but before the close was reported works on until it reports ready.
     const other = accepted(h, '2', 't2').ticketId!
     h.engine.bindThread(other, { source: 'gh', id: 'pr-12' }, true)

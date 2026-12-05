@@ -5,6 +5,8 @@ import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
+import { RoleModelSchema, type RoleModel } from '../../policy.ts'
+import { resolveRoleModel } from '../role-models.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
@@ -52,11 +54,12 @@ const RouteItemSchema = z.object({
   worktree_name: z.string().nullish().describe(`accept: ${WorktreeNameSchema.description ?? ''}`),
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
+  worker_model: RoleModelSchema.nullish().describe('accept: the model and reasoning effort the ticket\'s worker starts with, as { provider, model, reasoningEffort }, from orchestrator_read models. Choose by the effort the task needs: a light model and low effort for a trivial copy or config edit, a strong model and high or xhigh effort for debugging, cross-project or unclear work. Omitted, the executor setting applies.'),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
-type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id'>
+type Field = Exclude<keyof RouteItem, 'kind' | 'trigger_id' | 'worker_model'>
 /** Each field's check, the kinds whose items read it and those that need it; an item of another kind leaves it unread. */
 const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: readonly Kind[] }> = {
   ticket_id: { check: z.string(), reads: ['attach', 'stop'], needs: ['attach', 'stop'] },
@@ -95,7 +98,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
+        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note, ...(item.worker_model ? { model: item.worker_model } : {}) })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
       if (decision.id === before) {
@@ -129,9 +132,17 @@ function routeTool(host: MainToolsHost): Tool {
     schema: z.object({ decisions: z.array(RouteItemSchema).min(1).max(20) }).strict(),
     execute: async ({ decisions }) => {
       const decided = new Map<string, string>()
+      // A worker model is checked against the live providers before its item runs, so an unknown one refuses the item alone.
+      const badModel = new Map<RouteItem, string>()
+      for (const item of decisions) {
+        if (item.kind !== 'accept' || !item.worker_model) continue
+        try { await resolveRoleModel(host.context, item.worker_model as RoleModel) } catch (error) {
+          badModel.set(item, `worker_model: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
       const results = decisions.map(item => {
         const head = { trigger_id: item.trigger_id, kind: item.kind }
-        const problem = invalid(item)
+        const problem = badModel.get(item) ?? invalid(item)
         if (problem) return { ...head, refused: problem }
         try {
           const result = route(host, item, decided)
@@ -161,8 +172,15 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     tool({
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
-      schema: z.object({ ticket_id: z.string() }).strict(),
-      execute: async args => routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id).id }),
+      schema: z.object({
+        ticket_id: z.string(),
+        worker_model: RoleModelSchema.nullish().describe('The model and reasoning effort the new assignment\'s worker uses from now on, as { provider, model, reasoningEffort }, from orchestrator_read models. Omitted, the ticket keeps its model.'),
+      }).strict(),
+      execute: async args => {
+        // An unknown model fails the call before the stalled assignment ends.
+        if (args.worker_model) await resolveRoleModel(host.context, args.worker_model as RoleModel)
+        return routed(host, { reason: 'Started a new assignment', ticketId: host.engine.retryTicket(args.ticket_id, args.worker_model ?? undefined).id })
+      },
     }),
     tool({
       name: 'orchestrator_ticket_request_status',
@@ -251,7 +269,9 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       schema: z.object({
         block: z.enum(['policy', 'eval', 'executor', 'pause', 'source']).describe('pause pauses or resumes processing: new Evals, dispatch and replies.'),
         source: z.string().min(1).optional().describe('With block source: the Source instance id, such as github or feishu.'),
-        value: z.unknown().describe('The whole block; a Source takes { enabled, config }, pause takes { paused }.'),
+        // A schema without a type lets some clients send the object as JSON text: parse it back.
+        value: z.preprocess(value => { if (typeof value !== 'string') return value; try { return JSON.parse(value) } catch { return value } },
+          z.unknown()).describe('The whole block; a Source takes { enabled, config }, pause takes { paused }.'),
         revision: z.number().int().nonnegative().describe('The block\'s revision; pause ignores it.'),
       }).strict()
         .refine(args => (args.block === 'source') === (args.source !== undefined), 'source names the Source instance, with block source only'),

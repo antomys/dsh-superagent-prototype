@@ -13,6 +13,7 @@ import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
+import type { RoleModel } from '../policy.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
@@ -53,13 +54,31 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 /**
+ * Tools of dsh-atlassian-plugin, when it is installed and signed in, so a worker reads its Jira issue with comments, links and
+ * linked Confluence pages, and publishes a Confluence page its issue asks for (operator choice; the Jira skill bounds where).
+ * creates a Jira issue the operator asks for, and moves its own finished issue to Done (operator choice; the Jira skill bounds
+ * when). None comments on or edits an issue: the Jira Source alone comments on one.
+ */
+const READ_ATLASSIAN_TOOLS = ['getJiraIssue', 'searchJiraIssuesUsingJql', 'getJiraIssueRemoteIssueLinks', 'getConfluencePage',
+  'getConfluencePageFooterComments', 'searchConfluenceUsingCql', 'getAccessibleAtlassianResources', 'lookupJiraAccountId',
+  'createConfluencePage', 'updateConfluencePage', 'createJiraIssue', 'getJiraProjectIssueTypesMetadata',
+  'getTransitionsForJiraIssue', 'transitionJiraIssue']
+  .map(tool => `mcp__atlassian__${tool}`)
+/**
+ * The read-only tools of dsh-gitlab-plugin, when it is installed, so a worker or the main Session reads a merge request's head,
+ * approvals, review threads, pipeline and job logs without `glab`. `gitlab_review` (comments, replies, resolves, approvals) and
+ * `gitlab_present` are left out: an Executor Session replies through its own account wrapper, and the main Session never writes.
+ */
+const READ_GITLAB_TOOLS = ['gitlab_read', 'gitlab_get_merge_request', 'gitlab_get_job_log', 'gitlab_list_merge_requests']
+/**
  * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list and
  * subagents. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
-  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
+  'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent',
+  ...READ_ATLASSIAN_TOOLS, ...READ_GITLAB_TOOLS]
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them.'
@@ -135,7 +154,7 @@ export class Sessions {
     })
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', model?: RoleModel): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
@@ -147,7 +166,7 @@ export class Sessions {
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
+    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : model ?? settings.executor.model)
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
@@ -260,7 +279,7 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }),
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', ...READ_GITLAB_TOOLS.filter(name => agent.ctx.tools.get(name, scopeParentOf(agent)))] }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
