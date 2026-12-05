@@ -1,13 +1,23 @@
 /**
  * GitLab Source kind: names the GitLab instance, the projects the agent works on and the agent's glab, which makes GitLab the
- * forge instead of github.com. It receives no events: requests reach the agent through other Sources, such as Jira, and
- * workers open merge requests with glab.
+ * forge instead of github.com. Requests reach the agent through other Sources, such as Jira, and workers open merge requests
+ * with glab. GitLab pushes no events here: a poll tracks the merge requests of tickets (see `gitlab-mr.ts`).
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { GitlabAccountsSchema } from '../deployment.ts'
-import { health, sourceContext } from './host.ts'
+import { record } from '../kv.ts'
+import { pollMergeRequests, tracking } from './gitlab-mr.ts'
+import { health, sourceContext, type SourceContext } from './host.ts'
 import type { Localized, SourceKind } from './kind.ts'
+import { pause } from './poll.ts'
+
+const POLL_MS = 60_000
+const FAILURES_BEFORE_ERROR = 3
+/** Polls in a row with nothing to track before polling pauses; it resumes once a ticket is open again. */
+const IDLE_POLLS = 3
+/** Merge requests updated after this time are read at the next poll; it trails each poll's start so none is missed. */
+const SINCE = record<string>('gitlab-mr-since')
 
 export const SOURCE = 'gitlab'
 const GitlabConfigSchema = GitlabAccountsSchema.strict()
@@ -16,7 +26,7 @@ export type GitlabConfig = z.infer<typeof GitlabConfigSchema>
 export const gitlabKind: SourceKind<GitlabConfig> = {
   kind: SOURCE,
   title: { zh: 'GitLab', en: 'GitLab' },
-  description: { zh: '智能体交付工作的 GitLab：实例、项目和 glab。设置了项目时取代 GitHub；它本身不接收消息。', en: 'The GitLab the agent delivers to: its instance, projects and glab. With a project set it replaces GitHub; it receives no messages itself.' },
+  description: { zh: '智能体交付工作的 GitLab：实例、项目和 glab。设置了项目时取代 GitHub；它轮询工单的合并请求，把新评论交给工单。', en: 'The GitLab the agent delivers to: its instance, projects and glab. With a project set it replaces GitHub; it polls the tickets\' merge requests and passes their new comments to the tickets.' },
   schema: GitlabConfigSchema,
   fields: [
     { key: 'host', type: 'text', pattern: '[A-Za-z0-9.\\-]+', label: { zh: 'GitLab 主机', en: 'GitLab host' },
@@ -52,15 +62,38 @@ export function apply(ctx: Context): void {
   ctx.effect(() => ctx.orchestrator.sources.register(gitlabKind), 'gitlab: source kind')
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, gitlabKind)
-    let stopped = false
-    void source.ready.then(() => {
-      if (stopped) return
-      const gitlab = source.configured() ? source.deployment.gitlab : undefined
-      if (!source.configured()) source.report('gitlab', health('paused', 'setupPending'))
-      else if (!gitlab) source.report('gitlab', health('paused', 'sourceOff'))
-      else source.report('gitlab', { state: 'ready', at: new Date().toISOString(),
-        detail: gitlab.repositories.map(item => item.path).join(', ') + ' on ' + gitlab.host + ' as @' + gitlab.login })
-    }, () => {})
-    return () => { stopped = true }
+    const controller = new AbortController()
+    const running = watch(source, controller.signal).catch((error: unknown) => { source.report('gitlab', { state: 'error', detail: String(error) }) })
+    return async () => { controller.abort(); await running }
   })
+}
+
+async function watch(source: SourceContext, signal: AbortSignal): Promise<void> {
+  await source.ready
+  if (signal.aborted) return
+  const gitlab = source.configured() ? source.deployment.gitlab : undefined
+  if (!source.configured()) { source.report('gitlab', health('paused', 'setupPending')); return }
+  if (!gitlab) { source.report('gitlab', health('paused', 'sourceOff')); return }
+  const where = gitlab.repositories.map(item => item.path).join(', ') + ' on ' + gitlab.host + ' as @' + gitlab.login
+  let failures = 0, idle = 0
+  while (!signal.aborted) {
+    // Paused: nothing is open to track, so wait without calling GitLab until a ticket opens or reopens.
+    if (idle >= IDLE_POLLS) {
+      if (!tracking(source)) { await pause(POLL_MS, signal); continue }
+      idle = 0
+    }
+    const started = new Date(Date.now() - POLL_MS).toISOString()
+    try {
+      const detail = await pollMergeRequests(source, gitlab, source.state.get(SINCE), signal)
+      source.state.set(SINCE, started)
+      idle = tracking(source) ? 0 : idle + 1
+      const paused = idle >= IDLE_POLLS ? '; paused: no open ticket or merge request' : ''
+      source.report('gitlab', { state: 'ready', at: new Date().toISOString(), detail: where + '; ' + detail + paused })
+      failures = 0
+    } catch (error) {
+      failures += 1
+      if (!signal.aborted && failures >= FAILURES_BEFORE_ERROR) source.report('gitlab', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
+    }
+    await pause(POLL_MS, signal)
+  }
 }

@@ -57,6 +57,7 @@ const IssueSchema = z.looseObject({
   }),
 })
 type Issue = z.infer<typeof IssueSchema>
+type Comment = NonNullable<Issue['fields']['comment']>['comments'][number]
 const SearchSchema = z.looseObject({ issues: z.array(z.unknown()).default([]), isLast: z.boolean().nullish(), nextPageToken: z.string().nullish() })
 
 const json = (text: string): unknown => JSON.parse(text.slice(text.indexOf('{')))
@@ -77,6 +78,20 @@ export function issueTrigger(issue: Issue, entry: number, config: JiraConfig): T
     channel: { source: SOURCE, thread: SOURCE + ':' + issue.key, address: { key: issue.key } },
     ...url ? { url } : {},
     meta: { key: issue.key, project: issue.fields.project?.key ?? '', status: issue.fields.status?.name ?? '', entry, kind: 'issue' } }
+}
+
+/**
+ * The Trigger of a comment on an issue a ticket follows. Keyed by the comment alone, so an edit is not delivered again; `human`
+ * is false for a bot's comment and for one this Source posted, which is written as the same person.
+ */
+export function commentTrigger(issue: Issue, comment: Comment, human: boolean, config: JiraConfig): Trigger {
+  const url = issueUrl(config, issue.key)
+  return { id: key('jira-comment', issue.key, comment.id), source: SOURCE, threads: [{ source: SOURCE, id: issue.key }],
+    actor: { source: SOURCE, id: comment.author?.accountId ?? '' }, human,
+    at: comment.created ? new Date(comment.created).toISOString() : new Date().toISOString(), text: cut(textOf(comment.body)),
+    channel: { source: SOURCE, thread: SOURCE + ':' + issue.key, address: { key: issue.key } },
+    ...url ? { url: url + '?focusedCommentId=' + comment.id } : {},
+    meta: { key: issue.key, project: issue.fields.project?.key ?? '', status: issue.fields.status?.name ?? '', kind: 'comment', commentId: comment.id } }
 }
 
 /** The Jira kind, bound to the Atlassian tools and to the Source's state for remembering sent comments. */
@@ -128,7 +143,7 @@ export function jiraKind(call: ReturnType<typeof atlassianCaller>, state: () => 
       },
     },
     threadContext: {
-      messageId: trigger => String(trigger.meta.key ?? ''),
+      messageId: trigger => String(trigger.meta.kind === 'comment' ? trigger.meta.commentId ?? '' : trigger.meta.key ?? ''),
       async read(_commands, trigger, part): Promise<ContextPart> {
         const issue = await readIssue(String(trigger.meta.key ?? trigger.threads[0]?.id ?? ''))
         const current = config()
@@ -204,6 +219,43 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
   return issues.length + ' issues matching; ' + started + ' new'
 }
 
+/** The comment GitLab's Jira integration posts when a commit or merge request names the issue; it posts as a user account. */
+const GITLAB_MENTION = /^\s*\[[^\]]*\]\([^)]*\) mentioned this issue in \[(merge request|a commit|commit)/
+
+/**
+ * One poll of the comments on the issues tickets follow: each comment made after its thread was first tracked becomes a
+ * Trigger, which the Engine stores once by its id.
+ * @returns how many new comments it passed on.
+ */
+export async function pollComments(ctx: SourceContext, call: AtlassianCall, config: JiraConfig, signal?: AbortSignal): Promise<number> {
+  const threads = new Map(ctx.threads.subscribed(SOURCE).filter(thread => thread.subscriptions.length).map(thread => [thread.ref.id, thread]))
+  const keys = [...threads.keys()].filter(issueKey => /^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey))
+  if (!keys.length) return 0
+  const own = new Set(ctx.state.keys(SENT).map(sent => ctx.state.get(sent)))
+  let passed = 0
+  let token: string | undefined
+  do {
+    const page = SearchSchema.parse(json(await call('searchJiraIssuesUsingJql', { cloudId: siteOf(config), jql: 'key in (' + keys.join(',') + ')',
+      maxResults: 100, fields: ['summary', 'status', 'project', 'updated', 'comment'], responseContentFormat: 'markdown', ...token ? { nextPageToken: token } : {} }, signal)))
+    for (const item of page.issues) {
+      const parsed = IssueSchema.safeParse(item)
+      const thread = parsed.success ? threads.get(parsed.data.key) : undefined
+      if (!parsed.success || !thread) continue
+      const since = Date.parse(thread.createdAt)
+      for (const comment of parsed.data.fields.comment?.comments ?? []) {
+        if (signal?.aborted) return passed
+        if (!comment.created || !(Date.parse(comment.created) > since)) continue
+        // A comment this Source posted (an acknowledgement, question or ready note) is already on the ticket: skip it.
+        if (own.has(comment.id)) continue
+        const human = !!comment.author && comment.author.accountType !== 'app' && !GITLAB_MENTION.test(textOf(comment.body))
+        if (await ctx.receive(commentTrigger(parsed.data, comment, human, config)) === 'stored') passed += 1
+      }
+    }
+    token = page.isLast === false && page.nextPageToken ? page.nextPageToken : undefined
+  } while (token && !signal?.aborted)
+  return passed
+}
+
 async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSignal): Promise<void> {
   let failures = 0
   await ctx.ready
@@ -211,7 +263,11 @@ async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSigna
   while (!signal.aborted) {
     const config = ctx.config<JiraConfig>(SOURCE)
     try {
-      if (config) ctx.report('jira', { state: 'ready', detail: await pollJira(ctx, call, config, signal), at: new Date().toISOString() })
+      if (config) {
+        const detail = await pollJira(ctx, call, config, signal)
+        const comments = await pollComments(ctx, call, config, signal)
+        ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments', at: new Date().toISOString() })
+      }
       else ctx.report('jira', health('paused', 'sourceOff'))
       failures = 0
     } catch (error) {

@@ -274,6 +274,9 @@ export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'sto
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
+/** A worker model chosen for one ticket: a provider, its model and an optional reasoning effort. */
+export interface WorkerModel { provider: string; model: string; reasoningEffort?: string }
+
 export interface Ticket {
   id: string
   title: string
@@ -303,6 +306,8 @@ export interface Ticket {
   origin: { triggerId: string; triggerIds: string[] }
   /** What its Executor chose: its short name, directory and assignment text. */
   execution?: Execution
+  /** The model and reasoning effort its worker Session starts with, chosen at acceptance; absent, the executor setting applies. */
+  model?: WorkerModel
   /** The latest failed delivery of an Input to its worker, until a delivery succeeds. */
   delivery?: { error: string; at: string }
 }

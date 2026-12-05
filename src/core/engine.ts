@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger, WorkerModel } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -49,7 +49,8 @@ export class Engine {
   /**
    * A Source's request to make an open ticket follow one of its Threads, such as a pull request's, `own` when the ticket
    * opened it: the ticket subscribes to it, and a ready report ends it only once `followsDone` holds (see `Tickets.followsDone`).
-   * @throws UserError when the ticket is unknown or has ended.
+   * An ended ticket a person did not stop is only subscribed (see `Tickets.bind`).
+   * @throws UserError when the ticket is unknown or a person stopped it.
    */
   bindThread(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
     return this.repo.atomic(() => this.tickets.bind(ticketId, thread, own))
@@ -160,10 +161,10 @@ export class Engine {
   stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
   /**
    * A person retries a ticket whose worker reported failed or blocked (or whose input delivery failed): the stalled
-   * Assignment ends and a new one starts under the same Mandate.
+   * Assignment ends and a new one starts under the same Mandate, on `model` when given.
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
-  retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  retryTicket(ticketId: string, model?: WorkerModel): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId, model)) }
 
   // The Executor
 

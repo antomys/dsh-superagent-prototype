@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { expect, it, vi } from 'vitest'
-import { stopSubagents, untilQuiet } from '../src/executor/background.ts'
+import { stopSubagents, subagentsFrom, untilQuiet } from '../src/executor/background.ts'
 import { jobRegistry } from './fixtures/host.ts'
 
 /** A context with DSH's job registry and subagents, and an idle worker agent with one live subagent, `child-1`. */
@@ -74,4 +74,28 @@ it('gives up a release of subagents that does not end within 10 seconds, and can
     await stopping
   } finally { vi.useRealTimers() }
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+})
+
+it('uses DSH 0.2.2-rc.5\'s tree operations when the host has no waitForChildren, listChildren or drainChildren', async () => {
+  const { ctx, agent, jobs } = setup(async () => false)
+  const tree = {
+    waitForTreeWork: vi.fn(async () => false),
+    listDescendants: vi.fn(async () => [{ id: 'child-1' }]),
+    drainDescendants: vi.fn(async () => {}),
+  }
+  const services: Record<string, unknown> = { jobs: jobs.service, subagents: tree }
+  const treeCtx = { get: (name: string) => services[name], agents: { get: () => agent } } as unknown as Context
+  expect(await untilQuiet(treeCtx, agent, new AbortController().signal)).toBe(true)
+  expect(tree.waitForTreeWork).toHaveBeenCalledWith(agent)
+  await stopSubagents(treeCtx, agent)
+  expect(tree.listDescendants).toHaveBeenCalledWith('worker-t1')
+  expect(tree.drainDescendants).toHaveBeenCalledWith([agent])
+  expect(ctx).toBeDefined()
+})
+
+it('keeps a host that has the older operations as it is, and has nothing for one with neither', () => {
+  const older = { waitForChildren: async () => false, listChildren: async () => [], drainChildren: async () => {} }
+  expect(subagentsFrom(older)).toBe(older)
+  expect(subagentsFrom({})).toBeUndefined()
+  expect(subagentsFrom(undefined)).toBeUndefined()
 })

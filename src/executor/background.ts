@@ -27,7 +27,30 @@ const DRAIN_LIMIT_MS = 10_000
 const COLLECT_WAIT_MS = 10 * 60_000
 
 const registry = (ctx: Context): Jobs | undefined => ctx.get('jobs') as Jobs | undefined
-const subagentsOf = (ctx: Context): Subagents | undefined => ctx.get('subagents') as Subagents | undefined
+/**
+ * DSH's subagents as the Executor uses them. A DSH release that has `waitForChildren`, `listChildren` and `drainChildren` is used
+ * as it is; DSH 0.2.2-rc.5 names the same three operations `waitForTreeWork`, `listDescendants` and `drainDescendants`, which
+ * the worker, the root of its own subagent tree, calls in their place. Without this, a worker whose turn ends while its
+ * subagents run fails with `waitForChildren is not a function`.
+ */
+interface TreeSubagents {
+  waitForTreeWork(root: Agent): Promise<boolean>
+  listDescendants(rootSessionId: string, signal?: AbortSignal): Promise<readonly { id: string }[]>
+  drainDescendants(parents: readonly Agent[]): Promise<void>
+}
+export function subagentsFrom(service: unknown): Subagents | undefined {
+  if (!service) return undefined
+  const named = service as Partial<Subagents>
+  if (typeof named.waitForChildren === 'function') return service as Subagents
+  const tree = service as Partial<TreeSubagents>
+  if (typeof tree.waitForTreeWork !== 'function') return undefined
+  return {
+    waitForChildren: parent => tree.waitForTreeWork!(parent),
+    listChildren: async parentSessionId => (await tree.listDescendants?.(parentSessionId)) ?? [],
+    drainChildren: async parent => { await tree.drainDescendants?.([parent]) },
+  }
+}
+const subagentsOf = (ctx: Context): Subagents | undefined => subagentsFrom(ctx.get('subagents'))
 const running = (status: string) => status === 'running' || status === 'stopping'
 /** The jobs the Session owns that run, but those in `except`, such as the ones left to a person. */
 const owned = (jobs: Jobs, sessionId: string, except?: ReadonlySet<string>) =>
