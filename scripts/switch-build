@@ -9,8 +9,8 @@
 # records the build the service runs (set after each restart it does; the first use names it with --from, since the
 # checkout may already be elsewhere) and the one before,
 # which --rollback goes to; a second --rollback goes forward again. It always builds and restarts, also the build that
-# runs, so it never reports success for a stopped service. A failed build puts the checkout, lib/ and node_modules back.
-# pnpm install runs only when the lockfile differs.
+# runs, so it never reports success for a stopped service, and runs pnpm install --frozen-lockfile before each build. A
+# failed build puts the checkout, lib/ and node_modules back.
 set -Eeuo pipefail
 ROOT=${SWITCH_BUILD_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 [ -f "$ROOT/package.json" ] || ROOT=$(cd "$(dirname "$0")/../.." && pwd)   # run as .artifacts/control/switch-build
@@ -73,7 +73,7 @@ git cat-file -e "$to_sha^{commit}" 2>/dev/null || { echo "commit $to_sha is gone
 [ "${first:-0}" = 0 ] || [ "$DRY" = 1 ] || echo "$run_sha $run_branch" > "$STATE/running"
 echo "switching $PROFILE from ${run_branch:-detached} ${run_sha:0:10} to ${to_branch:-detached} ${to_sha:0:10}"
 run() { printf '+ %s\n' "$*"; [ "$DRY" = 1 ] || "$@"; }
-[ "$DRY" = 1 ] && { echo "+ git checkout ${to_branch:-$to_sha}"; echo "+ pnpm build"; echo "+ scripts/dsh-superagent --profile $PROFILE restart"; exit 0; }
+[ "$DRY" = 1 ] && { echo "+ git checkout ${to_branch:-$to_sha}"; echo "+ pnpm install --frozen-lockfile"; echo "+ pnpm build"; echo "+ scripts/dsh-superagent --profile $PROFILE restart"; exit 0; }
 
 # Keep what lib/ holds now, to put back if the build fails.
 rm -rf "$STATE/lib.saved"; [ -d lib ] && cp -a lib "$STATE/lib.saved"
@@ -92,7 +92,7 @@ trap 'restore; exit 1' ERR
 # Check out the branch while it still points at the commit, else the commit itself.
 if [ -n "$to_branch" ] && [ "$(git rev-parse "refs/heads/$to_branch")" = "$to_sha" ]; then run git checkout --quiet "$to_branch"
 else run git checkout --quiet --detach "$to_sha"; fi
-if ! git diff --quiet "$head_sha" "$to_sha" -- package.json pnpm-lock.yaml; then installed=1; run pnpm install --frozen-lockfile; fi
+installed=1; run pnpm install --frozen-lockfile
 run pnpm build
 trap - ERR
 echo "$to_sha" > "$STATE/built"

@@ -70,9 +70,11 @@ it('switches to a commit without the switcher and rolls back from the saved laun
 
 it('records the build --from names on first use, so a checkout already moved to the switcher still rolls back to it', async () => {
   // The service runs a, which predates the switcher; the checkout was moved to b to get it.
-  const a = commit('a', { 'package.json': '{}', 'src.txt': 'a' })
-  const b = commit('b', { 'scripts/switch-build': SCRIPT })
+  const a = commit('a', { 'package.json': '{}', 'pnpm-lock.yaml': 'v1' })
+  const b = commit('b', { 'scripts/switch-build': SCRIPT, 'pnpm-lock.yaml': 'v2' })
   switchBuild('--from', a, 'HEAD')
+  // The lockfile changed since the running build, though not since the checkout: the install still runs first.
+  expect(calls()).toEqual([`pnpm install --frozen-lockfile at ${short(b)}`, `pnpm build at ${short(b)}`, 'service --profile superagent restart'])
   expect([record('running'), record('previous')]).toEqual([b, `${a}`])
   expect(() => launcher('--from', a, b)).toThrow(/first use only/)
   launcher('--rollback')
