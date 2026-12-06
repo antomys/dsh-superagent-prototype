@@ -291,4 +291,4 @@ Three optional JSON files under `~/.config/dsh-superagent/` (mode 600; each path
 
 **Scheduled-task model.** When `defaultModel` is set and DSH's `schedule_create` accepts a `model`, the main Session's `schedule_create` is refused until it names one (the refusal states the default), unless the schedule is delivered to the Session itself. The person may ask for another model.
 
-**Worker comments.** A worker may comment on or transition the Jira issue its ticket started from or follows, and no other: `addCommentToJiraIssue` and `transitionJiraIssue` on another issue, or on an issue named by id, are refused.
+**Worker comments.** A worker may comment on or transition any Jira issue in the project of an issue its ticket started from or follows, and no other: `addCommentToJiraIssue` and `transitionJiraIssue` on an issue of another project, on any issue when the ticket has none, or on an issue named by id, are refused.

@@ -1,11 +1,11 @@
-/** Tool-call guards: a worker acts only on its own Jira issue, and the main Session's schedules name a model. */
+/** Tool-call guards: a worker acts only on Jira issues of its own ticket's project, and the main Session's schedules name a model. */
 import { z } from 'zod'
 import type { Ticket } from '../core/index.ts'
 import { configPath, readJson } from '../infra/local-config.ts'
 
 export interface ToolCall { name: string; arguments: unknown }
 const ATLASSIAN = 'mcp__atlassian__'
-/** The Atlassian tools that change an issue, which a worker may use on its own issue only. */
+/** The Atlassian tools that change an issue, which a worker may use on issues of its ticket's project only. */
 export const ISSUE_TOOLS: readonly string[] = ['addCommentToJiraIssue', 'transitionJiraIssue'].map(tool => ATLASSIAN + tool)
 const ISSUE_KEY = /^[A-Z][A-Z0-9_]*-\d+$/
 
@@ -19,18 +19,18 @@ export function ticketIssues(ticket: Pick<Ticket, 'channels' | 'follows'>): Set<
 
 /**
  * The refusal for a call that comments on or transitions an issue the ticket does not belong to, `undefined` for any other call.
- * The issue must be named by its key: an id cannot be compared with the ticket's issues, so it is refused too.
+ * The issue must be named by its key: an id has no project to compare, so it is refused too. Any issue in a project of one of the ticket's issues is allowed.
  */
 export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { name, arguments: input }: ToolCall): string | undefined {
   if (!ISSUE_TOOLS.includes(name)) return undefined
   const target = (input as { issueIdOrKey?: unknown } | null | undefined)?.issueIdOrKey
-  const own = [...ticketIssues(ticket)]
-  const where = own.length ? `this ticket's issue (${own.join(', ')})` : 'no issue, as this ticket did not start on Jira'
+  const projects = new Set([...ticketIssues(ticket)].map(key => key.split('-')[0]!))
+  const where = projects.size ? `issues in project ${[...projects].join(', ')}` : 'no issue, as this ticket did not start on Jira'
   if (typeof target !== 'string' || !ISSUE_KEY.test(target.trim().toUpperCase())) {
     return `${name.slice(ATLASSIAN.length)} refused: name the issue by its key, such as ABC-123; a worker may act on ${where} only`
   }
-  if (!ticketIssues(ticket).has(target.trim().toUpperCase())) {
-    return `${name.slice(ATLASSIAN.length)} refused: ${target} is not this ticket's issue; a worker may act on ${where} only`
+  if (!projects.has(target.trim().toUpperCase().split('-')[0]!)) {
+    return `${name.slice(ATLASSIAN.length)} refused: ${target} is not in this ticket's project; a worker may act on ${where} only`
   }
   return undefined
 }

@@ -14,9 +14,15 @@ describe('foreignIssue', () => {
     expect(foreignIssue(ticket, comment('abc-2'))).toBeUndefined()
     expect(foreignIssue(ticket, { name: 'mcp__atlassian__transitionJiraIssue', arguments: { issueIdOrKey: 'ABC-1' } })).toBeUndefined()
   })
-  it('rejects a comment or a move on a foreign issue', () => {
-    expect(foreignIssue(ticket, comment('XYZ-9'))).toMatch(/refused: XYZ-9 is not this ticket's issue/)
+  it('lets a worker comment on and move another issue of its own project, in any letter case', () => {
+    expect(foreignIssue(ticket, comment('ABC-99'))).toBeUndefined()
+    expect(foreignIssue(ticket, comment('abc-7'))).toBeUndefined()
+    expect(foreignIssue(ticket, { name: 'mcp__atlassian__transitionJiraIssue', arguments: { issueIdOrKey: 'ABC-99' } })).toBeUndefined()
+  })
+  it('rejects a comment or a move on an issue of another project', () => {
+    expect(foreignIssue(ticket, comment('XYZ-9'))).toMatch(/refused: XYZ-9 is not in this ticket's project; a worker may act on issues in project ABC only/)
     expect(foreignIssue(ticket, { name: 'mcp__atlassian__transitionJiraIssue', arguments: { issueIdOrKey: 'XYZ-9' } })).toMatch(/refused/)
+    expect(foreignIssue(ticket, comment('ABCD-1'))).toMatch(/refused/)
   })
   it('rejects an issue named by id, a missing issue, and any issue for a ticket not from Jira', () => {
     expect(foreignIssue(ticket, comment('10001'))).toMatch(/by its key/)
