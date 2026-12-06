@@ -44,6 +44,21 @@ export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { nam
   return undefined
 }
 
+/**
+ * The ID of the Jira comment a successful `addCommentToJiraIssue` call posted, read from the JSON in the tool's answer;
+ * `undefined` for any other call, a failed one, or an answer without an ID.
+ */
+export function postedComment({ name }: ToolCall, result: { isError?: boolean; content?: readonly { type?: string; text?: string }[] }): string | undefined {
+  if (name !== ATLASSIAN + 'addCommentToJiraIssue' || result.isError) return undefined
+  const text = (result.content ?? []).flatMap(block => block.type === 'text' && block.text ? [block.text] : []).join('\n')
+  const start = text.indexOf('{')
+  if (start === -1) return undefined
+  try {
+    const id = (JSON.parse(text.slice(start)) as { id?: unknown }).id
+    return typeof id === 'string' || typeof id === 'number' ? String(id) : undefined
+  } catch { return undefined }
+}
+
 const ScheduledTasksSchema = z.object({
   defaultModel: z.object({ provider: z.string().min(1), model: z.string().min(1), reasoningEffort: z.string().min(1).optional() }).strict(),
 }).strict()

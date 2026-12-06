@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { foreignIssue, scheduleModel, scheduleDefaultModel, ticketIssues } from '../src/app/guards.ts'
+import { foreignIssue, postedComment, scheduleModel, scheduleDefaultModel, ticketIssues } from '../src/app/guards.ts'
 
 const ticket = { channels: [{ source: 'jira', thread: 'jira:ABC-1', address: { key: 'ABC-1' } }, { source: 'gitlab', thread: 'gitlab:x', address: { key: 'x' } }],
   follows: [{ thread: 'jira:DEF-2', own: false }] }
@@ -78,5 +78,20 @@ describe('scheduleModel', () => {
     expect(scheduleDefaultModel(file)).toEqual({ provider: 'p', model: 'm' })
     writeFileSync(file, '{ nope')
     expect(scheduleDefaultModel(file)).toBeUndefined()
+  })
+})
+
+describe('postedComment', () => {
+  const text = (value: string, isError = false) => ({ isError, content: [{ type: 'text', text: value }] })
+  it('names the Jira comment a successful addCommentToJiraIssue call posted, from the JSON in its answer', () => {
+    expect(postedComment(comment('ABC-1'), text('{"id":"10042","author":{"accountId":"a"}}'))).toBe('10042')
+    expect(postedComment(comment('ABC-1'), text('Comment added:\n{"id":10043}'))).toBe('10043')
+  })
+  it('names nothing for another tool, a failed call or an answer without an id', () => {
+    expect(postedComment(move('ABC-1'), text('{"id":"1"}'))).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), text('{"id":"1"}', true))).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), text('posted'))).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), text('{"ok":true}'))).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), { isError: false, content: [] })).toBeUndefined()
   })
 })

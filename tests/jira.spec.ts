@@ -1,4 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { Store } from '../src/app/store.ts'
+import { KV } from '../src/kv.ts'
 import { atlassianCaller, pollJira, issueTrigger, pollComments } from '../src/sources/jira.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 
@@ -13,6 +18,9 @@ function fake() {
   return { ctx, received }
 }
 const search = (keys: string[]) => async () => JSON.stringify({ issues: keys.map(issue), isLast: true })
+
+let directory: string | undefined
+afterEach(() => { if (directory) rmSync(directory, { recursive: true, force: true }); directory = undefined })
 
 describe('Jira Source', () => {
   it('takes the first poll as a baseline, then starts work for each issue that comes to match, again after it left', async () => {
@@ -114,5 +122,32 @@ describe('Jira Source', () => {
   it('asks nothing when no ticket follows an issue', async () => {
     const ctx = { state: { keys: () => [] }, threads: { subscribed: () => [] } } as unknown as SourceContext
     expect(await pollComments(ctx, async () => { throw new Error('no call expected') }, config)).toBe(0)
+  })
+  it('does not read a comment a worker posted, on its own issue or another, as the person\'s message, across a restart, while the person\'s own still is', async () => {
+    directory = mkdtempSync(join(tmpdir(), 'jira-self-'))
+    const path = join(directory, 'state.sqlite')
+    const person = { accountId: 'acc-1', displayName: 'Operator', accountType: 'atlassian' }
+    const at = '2026-01-03T12:00:00.000+0000'
+    const comments: Record<string, { id: string; author: typeof person; body: string; created: string }[]> = {
+      'PROJ-7': [{ id: '601', author: person, body: 'Worker note on its own issue', created: at }, { id: '603', author: person, body: 'Please also handle X', created: at }],
+      'PROJ-8': [{ id: '602', author: person, body: 'Test-check verdict from another ticket\'s worker', created: at }],
+    }
+    const call = async (_tool: string, args: Record<string, unknown>) => JSON.stringify({ isLast: true, issues: Object.keys(comments).filter(key => String(args.jql).includes(key))
+      .map(key => ({ ...issue(key), fields: { ...issue(key).fields, comment: { comments: comments[key] } } })) })
+    const poll = async (store: Store) => {
+      const received: { id: string; human: boolean; text: string }[] = []
+      const ctx = { state: { get: (k: string) => store.get(k), set: () => {}, keys: (family: { prefix: string }) => store.keys(family.prefix) },
+        receive: async (trigger: { id: string; human: boolean; text: string }) => { received.push(trigger); return 'stored' },
+        threads: { subscribed: () => ['PROJ-7', 'PROJ-8'].map(id => ({ ref: { source: 'jira', id }, createdAt: '2026-01-02T00:00:00.000Z', subscriptions: ['t1'] })) } } as unknown as SourceContext
+      await pollComments(ctx, call, config)
+      return received
+    }
+    let store = new Store(path)
+    // The worker's comment ids are recorded (see `tests/runtime.spec.ts`), then the process restarts before the Source polls.
+    for (const id of ['601', '602']) store.set(KV.jira.sent('comment:' + id), id)
+    store.close()
+    store = new Store(path)
+    expect((await poll(store)).map(trigger => [trigger.text, trigger.human])).toEqual([['Please also handle X', true]])
+    store.close()
   })
 })

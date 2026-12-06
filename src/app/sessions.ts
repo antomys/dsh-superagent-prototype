@@ -20,7 +20,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
-import { foreignIssue, scheduleDefaultModel, scheduleModel } from './guards.ts'
+import { foreignIssue, postedComment, scheduleDefaultModel, scheduleModel } from './guards.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -356,6 +356,12 @@ export class Sessions {
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       const jira = store.settings().sources.jira?.config as { cloudId?: string; site?: string } | undefined
       return foreignIssue(current, execution, jira?.cloudId || jira?.site || '')
+    }),
+    // A worker comments as the person the deployment acts as; recording the comment keeps the Jira Source from reading it back
+    // as that person's message, on whichever issue it was posted (see `pollComments`).
+    agent.ctx.on('tools/result', (execution, result) => {
+      const id = postedComment(execution, result)
+      if (id) store.set(KV.jira.sent('comment:' + id), id)
     })]
   }
   /**
