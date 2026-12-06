@@ -124,8 +124,12 @@ it('puts back the checkout, lib and dependencies after a failed build, and repor
   expect(calls().slice(-2)).toEqual([`pnpm install --frozen-lockfile at ${short(a)}`, `pnpm build at ${short(a)}`])
   // When the install for the target and the one for the commit put back both fail, lib/ is still put back and the failure named.
   writeFileSync(join(root, 'install-fails'), '')
-  expect(() => launcher('main')).toThrow(/could not put back: pnpm install/)
-  expect([git('rev-parse', 'HEAD'), built()]).toEqual([a, short(a)])
+  writeFileSync(join(root, 'lib', 'built.txt'), 'the running artifact\n')
+  writeFileSync(join(root, 'calls.log'), '')
+  expect(() => launcher('main')).toThrow(/could not put back: pnpm install; lib\/ from before the switch is back/)
+  // No build on the wrong dependencies: the original artifact is back.
+  expect(calls().filter(line => line.startsWith('pnpm build'))).toEqual([])
+  expect([git('rev-parse', 'HEAD'), built()]).toEqual([a, 'the running artifact'])
   rmSync(join(root, 'install-fails'))
   git('checkout', '-q', 'main'); git('rm', '-q', 'build-fails')
   const c = commit('c', { 'src.txt': 'c' })

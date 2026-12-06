@@ -84,10 +84,12 @@ restore() {
   echo "build failed; putting back the running build ${run_sha:0:10}" >&2
   { [ -n "$run_branch" ] && [ "$(git rev-parse "refs/heads/$run_branch" 2>/dev/null)" = "$run_sha" ] && git checkout --quiet --force "$run_branch" \
     || git checkout --quiet --force --detach "$run_sha"; } || failed+=(checkout)
-  pnpm install --frozen-lockfile >&2 || failed+=("pnpm install")
-  if ! pnpm build >&2; then failed+=("pnpm build"); rm -rf lib; [ ! -d "$STATE/lib.saved" ] || cp -a "$STATE/lib.saved" lib; fi
+  [ ${#failed[@]} != 0 ] || pnpm install --frozen-lockfile >&2 || failed+=("pnpm install")
+  # Rebuild only on the running build's checkout and dependencies; otherwise lib/ from before the switch comes back.
+  [ ${#failed[@]} != 0 ] || pnpm build >&2 || failed+=("pnpm build")
+  if [ ${#failed[@]} != 0 ]; then rm -rf lib; [ ! -d "$STATE/lib.saved" ] || cp -a "$STATE/lib.saved" lib; fi
   if [ ${#failed[@]} = 0 ]; then echo "the checkout, dependencies and lib/ are those of ${run_sha:0:10} again; the service was not touched" >&2
-  else echo "could not put back: ${failed[*]}. lib/ before the switch is kept in $STATE/lib.saved; the service was not touched" >&2; fi
+  else echo "could not put back: ${failed[*]}; lib/ from before the switch is back, and kept in $STATE/lib.saved; the service was not touched" >&2; fi
 }
 trap 'restore; exit 1' ERR
 # Check out the branch while it still points at the commit, else the commit itself.
