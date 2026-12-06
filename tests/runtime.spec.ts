@@ -1746,21 +1746,23 @@ it('gives a subagent of a worker\'s subagent the same work tools and guard', asy
   expect(guards.get('grandchild-1')!({ name: 'read', arguments: {} })).toBe('Ticket ended; new work needs a new authorized ticket')
 })
 
-it('records the Jira comment a worker or its subagent posted as the plugin\'s own, and none a failed call or another tool made', async () => {
+it('records the Jira comment a worker or its subagent posted as the plugin\'s own, and none a failed call, an edit or another tool made', async () => {
   const { sessionId } = await acceptedTicket()
   await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-1' })
   const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
   child.session.header = { parentSession: sessionId }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
-  const call = (name: string) => ({ name, arguments: {} })
-  const answer = (text: string, isError = false) => ({ isError, content: [{ type: 'text', text }] })
+  const call = (name: string, args: unknown = {}) => ({ name, arguments: args })
+  const answer = (text: string, isError = false) => ({ isError, content: [{ type: 'text', text }], value: { content: [{ type: 'text', text }] } })
   const add = 'mcp__atlassian__addCommentToJiraIssue'
   const emit = (id: string, execution: unknown, result: unknown) => (agents.get(id)! as unknown as { ctx: { emit(...args: unknown[]): void } }).ctx.emit('tools/result', execution, result)
+  runtime.store.saveSettings({ ...runtime.store.settings(), sources: { ...runtime.store.settings().sources, jira: { enabled: true, config: { site: 'Acme.Atlassian.net/' } } } } as never)
   emit(sessionId, call(add), answer('{"id":"501"}'))
   emit('child-1', call(add), answer('{"id":"502"}'))
   emit(sessionId, call(add), answer('{"id":"503"}', true))
+  emit(sessionId, call(add, { commentId: '505' }), answer('{"id":"505"}'))
   emit(sessionId, call('mcp__atlassian__transitionJiraIssue'), answer('{"id":"504"}'))
-  expect(runtime.store.keys(KV.jira.sent).map(name => runtime.store.get(name)).sort()).toEqual(['501', '502'])
+  expect(runtime.store.keys(KV.jira.worker).sort()).toEqual([KV.jira.worker('acme.atlassian.net', '501'), KV.jira.worker('acme.atlassian.net', '502')])
 })
 
 it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {

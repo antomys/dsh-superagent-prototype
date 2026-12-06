@@ -134,20 +134,29 @@ describe('Jira Source', () => {
     }
     const call = async (_tool: string, args: Record<string, unknown>) => JSON.stringify({ isLast: true, issues: Object.keys(comments).filter(key => String(args.jql).includes(key))
       .map(key => ({ ...issue(key), fields: { ...issue(key).fields, comment: { comments: comments[key] } } })) })
-    const poll = async (store: Store) => {
+    const poll = async (store: Store, during?: () => void) => {
       const received: { id: string; human: boolean; text: string }[] = []
       const ctx = { state: { get: (k: string) => store.get(k), set: () => {}, keys: (family: { prefix: string }) => store.keys(family.prefix) },
         receive: async (trigger: { id: string; human: boolean; text: string }) => { received.push(trigger); return 'stored' },
         threads: { subscribed: () => ['PROJ-7', 'PROJ-8'].map(id => ({ ref: { source: 'jira', id }, createdAt: '2026-01-02T00:00:00.000Z', subscriptions: ['t1'] })) } } as unknown as SourceContext
-      await pollComments(ctx, call, config)
+      await pollComments(ctx, async (tool, args) => { const text = await call(tool, args); during?.(); return text }, config)
       return received
     }
     let store = new Store(path)
     // The worker's comment ids are recorded (see `tests/runtime.spec.ts`), then the process restarts before the Source polls.
-    for (const id of ['601', '602']) store.set(KV.jira.sent('comment:' + id), id)
+    for (const id of ['601', '602']) store.set(KV.jira.worker(config.site, id), true)
     store.close()
     store = new Store(path)
     expect((await poll(store)).map(trigger => [trigger.text, trigger.human])).toEqual([['Please also handle X', true]])
+    store.close()
+    // A worker posts and the call returns while a poll is waiting for Jira's answer.
+    store = new Store(path)
+    comments['PROJ-7']!.push({ id: '604', author: person, body: 'Worker note posted during a poll', created: at })
+    expect((await poll(store, () => { store.set(KV.jira.worker(config.site, '604'), true) })).map(trigger => trigger.text)).toEqual(['Please also handle X'])
+    // A marker for another Jira site does not hide a comment with the same id here.
+    comments['PROJ-7']!.push({ id: '605', author: person, body: 'Person on this site', created: at })
+    store.set(KV.jira.worker('other.atlassian.net', '605'), true)
+    expect((await poll(store)).map(trigger => trigger.text)).toEqual(['Please also handle X', 'Person on this site'])
     store.close()
   })
 })

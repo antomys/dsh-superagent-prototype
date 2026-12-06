@@ -44,19 +44,42 @@ export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { nam
   return undefined
 }
 
-/**
- * The ID of the Jira comment a successful `addCommentToJiraIssue` call posted, read from the JSON in the tool's answer;
- * `undefined` for any other call, a failed one, or an answer without an ID.
- */
-export function postedComment({ name }: ToolCall, result: { isError?: boolean; content?: readonly { type?: string; text?: string }[] }): string | undefined {
-  if (name !== ATLASSIAN + 'addCommentToJiraIssue' || result.isError) return undefined
-  const text = (result.content ?? []).flatMap(block => block.type === 'text' && block.text ? [block.text] : []).join('\n')
+const ADD_COMMENT = ATLASSIAN + 'addCommentToJiraIssue'
+interface ToolOutcome {
+  isError?: boolean
+  content?: readonly { type?: string; text?: string }[]
+  /** The tool's full value; for an MCP tool its `content` and `structuredContent`, which the text shown to the model may cut short. */
+  value?: unknown
+}
+const textOf = (content: readonly { type?: string; text?: string }[] | undefined): string =>
+  (content ?? []).flatMap(block => block.type === 'text' && block.text ? [block.text] : []).join('\n')
+const idIn = (text: string): string | undefined => {
   const start = text.indexOf('{')
   if (start === -1) return undefined
   try {
     const id = (JSON.parse(text.slice(start)) as { id?: unknown }).id
     return typeof id === 'string' || typeof id === 'number' ? String(id) : undefined
   } catch { return undefined }
+}
+
+/**
+ * The ID of the Jira comment a successful `addCommentToJiraIssue` call created, read from the tool's full value, else from
+ * the text shown to the model; `undefined` for any other call, a failed one, an edit of an existing comment (which does not
+ * make it the worker's), or an answer without an ID.
+ */
+export function postedComment({ name, arguments: input }: ToolCall, result: ToolOutcome): string | undefined {
+  if (name !== ADD_COMMENT || result.isError || (input as { commentId?: unknown } | null)?.commentId != null) return undefined
+  const value = result.value as { content?: { type?: string; text?: string }[]; structuredContent?: { id?: unknown } } | null | undefined
+  const structured = value?.structuredContent?.id
+  return typeof structured === 'string' || typeof structured === 'number' ? String(structured) : idIn(textOf(value?.content)) ?? idIn(textOf(result.content))
+}
+
+/** The refusal for a call that edits a comment no worker posted, as a person's comment is not a worker's to change; `undefined` otherwise. */
+export function ownCommentOnly({ name, arguments: input }: ToolCall, owned: (commentId: string) => boolean): string | undefined {
+  if (name !== ADD_COMMENT) return undefined
+  const id = (input as { commentId?: unknown } | null)?.commentId
+  if (id == null || owned(String(id))) return undefined
+  return `addCommentToJiraIssue refused: comment ${String(id)} was not posted by a worker; post a new comment instead of editing one`
 }
 
 const ScheduledTasksSchema = z.object({
