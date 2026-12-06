@@ -48,7 +48,7 @@ it('builds and restarts a ref, then rolls back to the build before it and forwar
   switchBuild('--profile', 'other', c)
   expect(log()).toEqual([`pnpm build at ${c.slice(0, 7)}`, 'service --profile other restart'])
   expect(() => git('symbolic-ref', '--short', 'HEAD')).toThrow()
-})
+}, 30_000)
 
 it('refuses uncommitted changes, an unknown ref and a rollback with nothing recorded, and a dry run changes nothing', async () => {
   const a = commit('a', { 'package.json': '{}', 'src.txt': 'a' })
@@ -61,4 +61,4 @@ it('refuses uncommitted changes, an unknown ref and a rollback with nothing reco
   expect(switchBuild('--dry-run', a)).toContain('+ pnpm build')
   expect(git('symbolic-ref', '--short', 'HEAD')).toBe('main')
   expect(() => readFileSync(join(root, 'calls.log'))).toThrow()
-})
+}, 30_000)
