@@ -10,6 +10,7 @@ import { family, record } from '../kv.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { ContextMessage, ContextPart, Localized, SourceKind } from './kind.ts'
 import { pause } from './poll.ts'
+import { runAtlassianExport } from './atlassian-export.ts'
 
 export const SOURCE = 'jira'
 const TOOL_PREFIX = 'mcp__atlassian__'
@@ -302,6 +303,7 @@ async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSigna
       if (config) {
         const detail = await pollJira(ctx, call, config, signal)
         const comments = await pollComments(ctx, call, config, signal)
+        await runAtlassianExport(ctx, call, config)
         ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments', at: new Date().toISOString() })
       }
       else ctx.report('jira', health('paused', 'sourceOff'))

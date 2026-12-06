@@ -371,6 +371,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/jira.ts` | The Jira kind and plugin entry, exported as `./jira-watch`: polls a JQL through dsh-atlassian-plugin's tools, and each issue that comes to match it is a Trigger; replies are issue comments |
 | `src/sources/gitlab.ts` | The GitLab kind and plugin entry, exported as `./gitlab-watch`: the host, projects and glab that make GitLab the forge instead of GitHub, and the loop that polls merge requests |
 | `src/sources/gitlab-mr.ts` | Merge request tracking: binds the agent's merge requests to Tickets by branch, passes their new notes on as Triggers (a worker's own reply as context only), and reports merges and closes |
+| `src/sources/atlassian-export.ts` | Atlassian export: every 15 minutes, with no LLM, writes the Jira queries and Confluence page trees named in a local JSON config (`~/.config/dsh-superagent/atlassian-export.json`, or the `DSH_SUPERAGENT_ATLASSIAN_EXPORT` env var) to Markdown under its folder, then runs the config's optional reindex command in the background |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
@@ -440,6 +441,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/gitlab-mr.spec.ts` | GitLab merge request tracking: binding by branch, notes from first sight on, a worker's own reply, an ended or stopped Ticket, and a merge |
+| `tests/atlassian-export.spec.ts` | Atlassian export: the 15-minute gate, first versus incremental queries, file format and front matter, redaction, a missing or invalid config file, and a failed run |
 | `tests/jira.spec.ts` | The Jira Source: the first poll's baseline, a Trigger each time an issue comes to match the JQL, and the Trigger's actor, address and link |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
