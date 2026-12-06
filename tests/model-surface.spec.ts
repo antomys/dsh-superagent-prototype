@@ -101,7 +101,7 @@ async function start() {
   const skills = new Map<string, Skill[]>()
   const inputs: { sessionId: string; text: string }[] = []
   const create = async ({ sessionId }: { sessionId: string }) => {
-    if (agents.has(sessionId)) return
+    if (agents.has(sessionId)) return { sessionId }
     const agentCtx = new Context()
     const own = new Map<string, Tool>(), registered: Skill[] = []
     tools.set(sessionId, own); skills.set(sessionId, registered)
@@ -126,6 +126,7 @@ async function start() {
     const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: () => {} }
     agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver(inbox.nextTurn), steer: deliver(inbox.nextStep),
       inject: record, status: 'idle', cancel: () => {}, whenIdle: async () => {}, session } as never)
+    return { sessionId }
   }
   const resolveAgent = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   const ctx = new Context()

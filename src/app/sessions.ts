@@ -169,16 +169,25 @@ export class Sessions {
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', model?: RoleModel): Promise<Agent> {
+    // Calls for one id run one after another, so two never both create it.
+    const run = (this.ensuring.get(id) ?? Promise.resolve()).catch(() => {}).then(() => this.ensureNow(id, cwd, title, role, model))
+    this.ensuring.set(id, run)
+    try { return await run } finally { if (this.ensuring.get(id) === run) this.ensuring.delete(id) }
+  }
+  private readonly ensuring = new Map<string, Promise<Agent>>()
+  private async ensureNow(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', model?: RoleModel): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
-      // A deleted Session's id may still be archived, which would block every turn of the one created under it.
       const registry = ctx.workspaceRegistry
-      if (registry.archivedSessionIds?.includes(id as SessionId)) await registry.unarchiveSession(id as SessionId)
       const workspace = await registry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+      const created = await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+      // DSH creates the Session under another id when someone took the named one meanwhile.
+      if (created.sessionId !== id) throw new Error(`DSH created Session ${created.sessionId} instead of ${id}`)
+      // A deleted Session's id may still be archived, and the archive gate would end every step of the new Session.
+      if (registry.archivedSessionIds?.includes(id as SessionId)) await registry.unarchiveSession(id as SessionId)
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error

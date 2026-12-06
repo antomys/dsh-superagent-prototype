@@ -6,6 +6,18 @@ beforeEach(async () => { h = await startRuntime() })
 afterEach(async () => { await h.stop() })
 
 const remoteError = (code: string, message: string) => ({ error: Object.assign(new Error(message), { name: 'RemoteError', code }) })
+/** A Workspace registry whose archive holds `ids` at first, with `unarchiveSession` as a spy. */
+function archive(...ids: string[]) {
+  const archived = new Set(ids)
+  const registry = h.ctx.get('workspaceRegistry') as unknown as Record<string, unknown>
+  registry.archivedSessionIds = { includes: (id: string) => archived.has(id) }
+  const unarchive = vi.fn(async (id: string) => { archived.delete(id) })
+  registry.unarchiveSession = unarchive
+  return { archived, unarchive }
+}
+const ticketId = (trigger: string) => h.runtime.store.tickets.list().find(ticket => ticket.origin.triggerId === trigger)?.id
+const ensurer = () => (h.runtime as unknown as { sessions: { ensure(...args: unknown[]): Promise<unknown> } }).sessions
+const lastReport = (id: string) => h.runtime.store.tickets.get(id)!.assignments.at(-1)!.report
 
 it('fails a launch and creates nothing when resolving answers anything but session/not-found, as a split DSH install does', async () => {
   h.controller.resolveAgent.mockImplementation(async (id: string) => h.agents.has(id) ? { agent: h.agents.get(id) }
@@ -13,20 +25,54 @@ it('fails a launch and creates nothing when resolving answers anything but sessi
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot fix the regression'))
   await h.runtime.idle()
   expect(h.controller.create).not.toHaveBeenCalledWith(expect.objectContaining({ sessionId: `worker-${ticket.id}` }))
-  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('resume failed') })
+  expect(lastReport(ticket.id)).toMatchObject({ state: 'failed', summary: expect.stringContaining('resume failed') })
 })
 
-it('takes a deleted worker Session\'s id out of the archive before creating it again, so its turns are not blocked', async () => {
-  const unarchived = new Set<string>()
-  const registry = h.ctx.get('workspaceRegistry') as unknown as Record<string, unknown>
-  // Every worker id starts archived, as one whose Session was archived and then deleted.
-  registry.archivedSessionIds = { includes: (id: string) => id.startsWith('worker-') && !unarchived.has(id) }
-  registry.unarchiveSession = vi.fn(async (id: string) => { unarchived.add(id) })
+it('unarchives a deleted worker Session\'s id once its new Session exists under that id', async () => {
+  const trigger = feishu('1', '@bot fix the regression')
+  const { archived, unarchive } = archive()
+  // The id is archived from before; the ticket id is known once the trigger is accepted, before the launch creates it.
+  h.controller.create.mockImplementationOnce(async (request: { sessionId: string }) => { archived.add(request.sessionId); return h.controller.create(request) })
+  const { sessionId } = await h.acceptedTicket(trigger)
+  await h.runtime.idle()
+  expect(unarchive).toHaveBeenCalledWith(sessionId)
+  expect(archived.has(sessionId)).toBe(false)
+  expect(h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId)).toBe(true)
+})
+
+it('keeps the archive when the create fails or DSH creates another id, and fails the launch', async () => {
+  const { archived, unarchive } = archive()
+  h.controller.create.mockImplementationOnce(async ({ sessionId }: { sessionId: string }) => { archived.add(sessionId); throw new Error('disk full') })
+  const first = await h.acceptedTicket(feishu('1', '@bot fix the regression'))
+  await h.runtime.idle()
+  expect(lastReport(first.ticket.id)).toMatchObject({ state: 'failed', summary: expect.stringContaining('disk full') })
+  expect(archived.has(first.sessionId)).toBe(true)
+
+  h.controller.create.mockImplementationOnce(async ({ sessionId }: { sessionId: string }) => { archived.add(sessionId); return { sessionId: 'session-minted' } })
+  const second = await h.acceptedTicket(feishu('2', '@bot fix the other one'))
+  await h.runtime.idle()
+  expect(lastReport(second.ticket.id)).toMatchObject({ state: 'failed', summary: expect.stringContaining('session-minted') })
+  expect(archived.has(second.sessionId)).toBe(true)
+  expect(unarchive).not.toHaveBeenCalled()
+  expect(ticketId(first.trigger.id)).toBe(first.ticket.id)
+})
+
+it('leaves an archived worker Session that still exists archived', async () => {
   const { sessionId } = await h.acceptedTicket(feishu('1', '@bot fix the regression'))
   await h.runtime.idle()
-  expect(registry.unarchiveSession).toHaveBeenCalledWith(sessionId)
-  const unarchivedAt = vi.mocked(registry.unarchiveSession as () => void).mock.invocationCallOrder[0]!
-  expect(unarchivedAt).toBeLessThan(h.controller.create.mock.invocationCallOrder.at(-1)!)
+  const { archived, unarchive } = archive(sessionId)
+  await ensurer().ensure(sessionId, h.directory, 't', 'worker')
+  expect(unarchive).not.toHaveBeenCalled()
+  expect(archived.has(sessionId)).toBe(true)
+})
+
+it('creates a missing Session once when two callers ensure it at the same time', async () => {
+  const { sessionId } = await h.acceptedTicket(feishu('1', '@bot fix the regression'))
+  await h.runtime.idle()
+  h.agents.delete(sessionId)
+  h.controller.create.mockClear()
+  await Promise.all([ensurer().ensure(sessionId, h.directory, 't', 'worker'), ensurer().ensure(sessionId, h.directory, 't', 'worker')])
+  expect(h.controller.create).toHaveBeenCalledTimes(1)
 })
 
 it('reads a worker transcript through the session query on a DSH whose Session controller has no inspect', async () => {
