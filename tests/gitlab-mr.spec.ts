@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { CliError } from '../src/infra/commands.ts'
-import { approvalProblems, checkMergeRequests, HEALTH_EVERY_MS, mergeRequestProblems, ownReply, pollMergeRequests, ticketBranch, ticketOf, tracking } from '../src/sources/gitlab-mr.ts'
+import { approvalProblems, checkMergeRequests, HEALTH_EVERY_MS, mergeRequestProblems, ownReply, pollMergeRequests, pollProject, ticketBranch, ticketOf, tracking } from '../src/sources/gitlab-mr.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import type { Ticket } from '../src/core/index.ts'
 import type { GitlabAccount } from '../src/deployment.ts'
@@ -378,6 +378,25 @@ describe('GitLab merge request tracking', () => {
       await pollMergeRequests(h.ctx, gitlab, past)
       expect(h.received.map(t => t.actor.id)).toEqual(['alice'])
       expect(approvalProblems(h.ctx)).toEqual([])
+    })
+    it('replays a wake kept before a crash while the approvals cannot be read, once the merge request reads open, and goes on reporting the failure', async () => {
+      const h = setup()
+      h.approve(5, alice)
+      h.crash('before')
+      await expect(pollMergeRequests(h.ctx, gitlab, undefined)).rejects.toThrow('crashed')
+      for (const merged of [false, true]) {
+        const restarted = fake([ticket('t1', 'wait-units-abc')], new Map(h.state), new Set(h.ids))
+        restarted.set([mr(5, 'PROJ-1-wait-units-abc')])
+        restarted.detail(5, { iid: 5, state: merged ? 'merged' : 'opened', web_url: 'https://gitlab.example.com/dev/example-service/-/merge_requests/5' })
+        const read = restarted.ctx.commands.withSignal
+        restarted.ctx.commands.withSignal = () => ({ glab: async (args: string[]) => {
+          if (args.at(-1)!.includes('/approvals')) throw new Error('403 Forbidden')
+          return read().glab(args)
+        } }) as never
+        await pollProject(restarted.ctx, gitlab, 'dev/example-service', past)
+        expect(restarted.received.map(t => t.actor.id)).toEqual(merged ? [] : ['alice'])
+        expect(approvalProblems(restarted.ctx)).toHaveLength(merged ? 0 : 1)
+      }
     })
     it('discards an approval it kept when the merge request is then read as closed', async () => {
       const h = setup()

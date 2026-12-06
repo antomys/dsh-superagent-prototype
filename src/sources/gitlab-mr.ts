@@ -169,7 +169,8 @@ async function wakeOnApprovals(ctx: SourceContext, gitlab: GitlabAccount, projec
   const pending = [...ctx.state.get(PENDING(thread)) ?? []]
   const before = ctx.state.get(OCCURRENCE(thread)) ?? {}
   const occurrence: Record<string, { n: number; here: boolean }> = {}
-  let state: string | null | undefined
+  let state: string | null | undefined, failure: unknown
+  const unread = (error: unknown) => { if (!signal?.aborted) setUnread(ctx, thread, String(error).split('\n')[0]!.slice(0, 200)) }
   try {
     const approvals = await json(ctx, ApprovalsSchema, `projects/${encode(project)}/merge_requests/${mr.iid}/approvals`, signal)
     state = approvals.state
@@ -178,22 +179,20 @@ async function wakeOnApprovals(ctx: SourceContext, gitlab: GitlabAccount, projec
       const item = { user: user.id, username: user.username, approval: approved_at ?? `#${occurrence[user.id]!.n}` }
       if (user.username.toLowerCase() !== gitlab.login.toLowerCase() && !ctx.triggers.get(triggerId(item)) && !pending.some(other => triggerId(other) === triggerId(item))) pending.push(item)
     }
-  } catch (error) {
-    if (!signal?.aborted) setUnread(ctx, thread, String(error).split('\n')[0]!.slice(0, 200))
-    return
-  }
+  } catch (error) { failure = error }
+  // Wakes already kept are replayed even while the approvals cannot be read, once the merge request itself reads open.
+  if (failure !== undefined && !pending.length) return unread(failure)
   // shortcut: one small entry stays per approver GitLab gave no time for, until the merge request's records go; only GitLab versions that send no time need it.
-  for (const [id, was] of Object.entries(before)) if (!occurrence[id]) occurrence[id] = was.here ? { n: was.n + 1, here: false } : was
-  // What was seen is kept before the merge request is confirmed open, so a reset of the approvals meanwhile cannot lose it.
-  ctx.state.set(OCCURRENCE(thread), Object.keys(occurrence).length ? occurrence : undefined)
-  ctx.state.set(PENDING(thread), pending.length ? pending : undefined)
-  try { if (pending.length && !state) state = (await json(ctx, MergeRequestDetailSchema, `projects/${encode(project)}/merge_requests/${mr.iid}`, signal)).state }
-  catch (error) {
-    if (!signal?.aborted) setUnread(ctx, thread, String(error).split('\n')[0]!.slice(0, 200))
-    return
+  if (failure === undefined) {
+    for (const [id, was] of Object.entries(before)) if (!occurrence[id]) occurrence[id] = was.here ? { n: was.n + 1, here: false } : was
+    // What was seen is kept before the merge request is confirmed open, so a reset of the approvals meanwhile cannot lose it.
+    ctx.state.set(OCCURRENCE(thread), Object.keys(occurrence).length ? occurrence : undefined)
+    ctx.state.set(PENDING(thread), pending.length ? pending : undefined)
   }
+  try { if (pending.length && !state) state = (await json(ctx, MergeRequestDetailSchema, `projects/${encode(project)}/merge_requests/${mr.iid}`, signal)).state }
+  catch (error) { return unread(error) }
   if (state && state !== 'opened') return forget(ctx, thread)
-  setUnread(ctx, thread, undefined)
+  if (failure !== undefined) unread(failure); else setUnread(ctx, thread, undefined)
   while (pending.length) {
     // Checked right before each hand-over: a ticket may have been stopped while the read or the previous one was awaited.
     if (!wakeable(ctx, thread)) return forget(ctx, thread)
