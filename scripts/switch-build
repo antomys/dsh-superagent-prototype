@@ -70,15 +70,17 @@ else
   to_branch=$(git show-ref --verify --quiet "refs/heads/$REF" && echo "$REF" || true)
 fi
 git cat-file -e "$to_sha^{commit}" 2>/dev/null || { echo "commit $to_sha is gone" >&2; exit 1; }
-[ "${first:-0}" = 0 ] || [ "$DRY" = 1 ] || echo "$run_sha $run_branch" > "$STATE/running"
 echo "switching $PROFILE from ${run_branch:-detached} ${run_sha:0:10} to ${to_branch:-detached} ${to_sha:0:10}"
 run() { printf '+ %s\n' "$*"; [ "$DRY" = 1 ] || "$@"; }
 [ "$DRY" = 1 ] && { echo "+ git checkout ${to_branch:-$to_sha}"; echo "+ pnpm install --frozen-lockfile"; echo "+ pnpm build"; echo "+ scripts/dsh-superagent --profile $PROFILE restart"; exit 0; }
 
-# Keep what lib/ holds now, as the last resort if the running build cannot be rebuilt after a failed build. A recovery that
-# could not put it back leaves a marker, and the copy is the only good build left, so it is never replaced then.
-[ ! -e "$STATE/restore-incomplete" ] || { echo "an earlier recovery could not put back lib/: copy $STATE/lib.saved to $ROOT/lib, then remove $STATE/restore-incomplete" >&2; exit 1; }
+# Keep what lib/ holds now, as the last resort if the running build cannot be rebuilt after a failed build. From here until
+# lib/ is usable again a guard exists; while it does, lib.saved may be the only good build, so no switch starts.
+GUARD="$STATE/switch-incomplete"
+[ ! -e "$GUARD" ] || { echo "an earlier switch left lib/ unusable: copy $STATE/lib.saved to $ROOT/lib, then remove $GUARD" >&2; exit 1; }
 rm -rf "$STATE/lib.saved"; [ ! -d lib ] || cp -a lib "$STATE/lib.saved"
+touch "$GUARD" 2>/dev/null && [ -e "$GUARD" ] || { echo "cannot create $GUARD (disk full?); nothing was changed" >&2; exit 1; }
+[ "${first:-0}" = 0 ] || echo "$run_sha $run_branch" > "$STATE/running"
 # After a failed build: the running build's checkout, dependencies and lib/, rebuilt, so all three match it.
 restore() {
   set +e; trap - ERR
@@ -90,10 +92,12 @@ restore() {
   # Rebuild only on the running build's checkout and dependencies; otherwise lib/ from before the switch comes back.
   [ ${#failed[@]} != 0 ] || pnpm build >&2 || failed+=("pnpm build")
   if [ ${#failed[@]} != 0 ]; then
-    { rm -rf lib && { [ ! -d "$STATE/lib.saved" ] || cp -a "$STATE/lib.saved" lib; }; } || { failed+=("lib/ restore"); touch "$STATE/restore-incomplete"; }
+    { rm -rf lib && { [ ! -d "$STATE/lib.saved" ] || cp -a "$STATE/lib.saved" lib; }; } || failed+=("lib/ restore")
   fi
+  # lib/ is usable again unless its restore failed; only then does the guard stay.
+  [[ " ${failed[*]-} " == *" lib/ restore "* ]] || rm -f "$GUARD" || failed+=("removing $GUARD")
   if [ ${#failed[@]} = 0 ]; then echo "the checkout, dependencies and lib/ are those of ${run_sha:0:10} again; the service was not touched" >&2
-  elif [ -e "$STATE/restore-incomplete" ]; then echo "could not put back: ${failed[*]}. lib/ is INCOMPLETE; the build from before the switch is in $STATE/lib.saved: copy it to $ROOT/lib before the service restarts, then remove $STATE/restore-incomplete" >&2
+  elif [ -e "$GUARD" ]; then echo "could not put back: ${failed[*]}. lib/ may be INCOMPLETE; the build from before the switch is in $STATE/lib.saved: copy it to $ROOT/lib before the service restarts, then remove $GUARD" >&2
   else echo "could not put back: ${failed[*]}; lib/ from before the switch is back, and kept in $STATE/lib.saved; the service was not touched" >&2; fi
 }
 trap 'restore; exit 1' ERR
@@ -103,6 +107,7 @@ else run git checkout --quiet --detach "$to_sha"; fi
 run pnpm install --frozen-lockfile
 run pnpm build
 trap - ERR
+rm -f "$GUARD"
 echo "$to_sha" > "$STATE/built"
 
 code=0; run "$ROOT/scripts/dsh-superagent" --profile "$PROFILE" restart || code=$?

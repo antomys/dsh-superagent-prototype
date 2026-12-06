@@ -40,9 +40,11 @@ sha=$(git rev-parse --short HEAD); echo "pnpm $* at $sha" >> '${root}/calls.log'
 [ "$1" = build ] || exit 0
 rm -rf lib; mkdir lib; [ -f build-fails ] && exit 1
 echo "$sha" > lib/built.txt\n`, { mode: 0o755 })
+  // touch fails while `touch-fails` exists, as on a full disk.
+  writeFileSync(join(root, 'bin', 'touch'), `#!/bin/sh\n[ -f '${root}/touch-fails' ] && exit 1\nexec /usr/bin/touch "$@"\n`, { mode: 0o755 })
   // cp fails copying the saved build back while `cp-fails` exists.
   writeFileSync(join(root, 'bin', 'cp'), `#!/bin/sh\ncase "$*" in *"lib.saved lib") [ -f '${root}/cp-fails' ] && exit 1;; esac\nexec /bin/cp "$@"\n`, { mode: 0o755 })
-  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nnode_modules\nrestart-fails\ninstall-fails\ncp-fails\n')
+  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nnode_modules\nrestart-fails\ninstall-fails\ncp-fails\ntouch-fails\n')
   git('init', '-q', '-b', 'main')
 })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
@@ -134,12 +136,12 @@ it('puts back the checkout, lib and dependencies after a failed build, and repor
   expect([git('rev-parse', 'HEAD'), built()]).toEqual([a, 'the running artifact'])
   // When copying it back fails too, lib/ is reported incomplete and the copy is kept, also through a retry.
   writeFileSync(join(root, 'cp-fails'), '')
-  expect(() => launcher('main')).toThrow(/lib\/ is INCOMPLETE/)
+  expect(() => launcher('main')).toThrow(/lib\/ may be INCOMPLETE/)
   rmSync(join(root, 'cp-fails')); rmSync(join(root, 'install-fails'))
-  expect(() => launcher('main')).toThrow(/an earlier recovery could not put back lib\//)
+  expect(() => launcher('main')).toThrow(/an earlier switch left lib\/ unusable/)
   const saved = join(root, '.artifacts', 'control', 'profiles', 'superagent', 'lib.saved')
   expect(readFileSync(join(saved, 'built.txt'), 'utf8')).toBe('the running artifact\n')
-  execFileSync('/bin/cp', ['-a', saved, join(root, 'lib')]); rmSync(join(root, '.artifacts', 'control', 'profiles', 'superagent', 'restore-incomplete'))
+  execFileSync('/bin/cp', ['-a', saved, join(root, 'lib')]); rmSync(join(root, '.artifacts', 'control', 'profiles', 'superagent', 'switch-incomplete'))
   git('checkout', '-q', 'main'); git('rm', '-q', 'build-fails')
   const c = commit('c', { 'src.txt': 'c' })
   git('checkout', '-q', a)
@@ -160,6 +162,11 @@ it('refuses a bad profile, uncommitted changes, an unknown ref and a rollback wi
   writeFileSync(join(root, 'src.txt'), 'dirty')
   expect(() => switchBuild('--from', a, a)).toThrow(/uncommitted changes/)
   git('checkout', '-q', 'src.txt')
+  // Without its guard it does not start.
+  writeFileSync(join(root, 'touch-fails'), '')
+  expect(() => switchBuild('--from', a, 'HEAD~1')).toThrow(/cannot create .*switch-incomplete .*nothing was changed/)
+  expect([git('symbolic-ref', '--short', 'HEAD'), calls()]).toEqual(['main', []])
+  rmSync(join(root, 'touch-fails'))
   expect(switchBuild('--dry-run', '--from', a, a)).toContain('+ pnpm build')
   expect([git('symbolic-ref', '--short', 'HEAD'), calls()]).toEqual(['main', []])
 }, 60_000)
