@@ -46,6 +46,14 @@ export interface SessionsHost {
  */
 interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
 
+/**
+ * Whether resolving Session `id` failed because no Session has it. DSH answers `session/not-found`; one whose Session
+ * controller loads its own copy of the session-query package answers `gateway/internal` with this message instead.
+ * shortcut: matches DSH's message text; drop the second test once no supported DSH install can load duplicate copies.
+ */
+const missing = (id: string, error: { code: string; message: string }): boolean => error.code === 'session/not-found'
+  || error.code === 'gateway/internal' && error.message.endsWith(`SessionQueryError: session "${id}" not found`)
+
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
 declare module '@deepseek-ai/cordis' {
@@ -171,8 +179,11 @@ export class Sessions {
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', model?: RoleModel): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
-    if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
+    if ('error' in result && missing(id, result.error)) {
+      // A deleted Session's id may still be archived, which would block every turn of the one created under it.
+      const registry = ctx.workspaceRegistry
+      if (registry.archivedSessionIds?.includes(id as SessionId)) await registry.unarchiveSession(id as SessionId)
+      const workspace = await registry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
