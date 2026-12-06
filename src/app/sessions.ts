@@ -354,7 +354,8 @@ export class Sessions {
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
-      return foreignIssue(current, execution)
+      const jira = store.settings().sources.jira?.config as { cloudId?: string; site?: string } | undefined
+      return foreignIssue(current, execution, jira?.cloudId || jira?.site || '')
     })]
   }
   /**
