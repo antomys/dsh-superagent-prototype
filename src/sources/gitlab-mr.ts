@@ -15,6 +15,7 @@
 import { z } from 'zod'
 import { key, liveTicket, type Ticket, type Trigger } from '../core/index.ts'
 import type { GitlabAccount } from '../deployment.ts'
+import { CliError } from '../infra/commands.ts'
 import { family, record } from '../kv.ts'
 import type { SourceContext } from './host.ts'
 
@@ -28,11 +29,11 @@ const CHECKED = record<string>('gitlab-mr-health-at')
 /** The problem state last handed to a merge request's ticket, so one state is handed over once. */
 const HEALTH = family<string, [mr: string]>('gitlab-mr-health:')
 /**
- * What was seen of a merge request's approvals: the current approvals by approver's user id, each named by the time GitLab says
- * it was given, or by a random id when it says none; and the Triggers still to hand over, written before the hand-over so a
- * crash replays the same Trigger, which the engine drops as a duplicate if it was stored. A pending one outlives a revoke.
+ * The approvals of a merge request still to be handed over, written before the hand-over so a crash replays them even if the
+ * approver revokes meanwhile. A Trigger's id names its approval, so the engine's record of Triggers is what keeps one from
+ * being handed over twice; this holds nothing once they are handed over.
  */
-const APPROVED = family<{ seen: Record<string, string>; pending: { user: number; username: string; approval: string }[] }, [mr: string]>('gitlab-mr-approved:')
+const PENDING = family<{ user: number; username: string; approval: string }[], [mr: string]>('gitlab-mr-approved:')
 /** Why a merge request's approvals could not be read, by Thread id, until they can be. */
 const UNREAD = record<Record<string, string>>('gitlab-mr-approvals-unread')
 /** How often the open merge requests are checked for problems. */
@@ -135,7 +136,7 @@ const wakeable = (ctx: SourceContext, thread: string): boolean => {
 }
 /** Forgets what is kept of a merge request's approvals. */
 function forget(ctx: SourceContext, thread: string): void {
-  ctx.state.set(APPROVED(thread), undefined)
+  ctx.state.set(PENDING(thread), undefined)
   setUnread(ctx, thread, undefined)
 }
 function setUnread(ctx: SourceContext, thread: string, reason: string | undefined): void {
@@ -147,27 +148,24 @@ export const approvalProblems = (ctx: Pick<SourceContext, 'state'>): string[] =>
   Object.entries(ctx.state.get(UNREAD) ?? {}).map(([thread, reason]) => `${thread}: ${reason}`)
 
 /**
- * Hands the tickets bound to an open merge request one human Trigger per approval not seen before, as a person's comment on it
- * is (an ended ticket resumes unless a person stopped it). The agent account's own approval is ignored; any other approver counts,
- * a review bot included, since the deployment configures none. An approval is named by its `approved_at`; without one it is named
- * when first seen, and one revoked and given again between two reads goes unseen (shortcut: GitLab versions that send no time).
- * The state comes from the approvals read when it has one, and from the merge request otherwise, since the list that found it may
- * be stale; a merged or closed one gets nothing. A failed read is recorded for `approvalProblems` and left for the next poll or
- * sweep, so it does not hold back the notes.
+ * Hands the tickets bound to an open merge request one human Trigger per approval the engine has not received, as a person's
+ * comment on it is (an ended ticket resumes unless a person stopped it). The agent account's own approval is ignored; any other
+ * approver counts, a review bot included, since the deployment configures none. An approval is named by its `approved_at`, so one
+ * given again is a new Trigger; GitLab versions that send no time name it by the approver alone, and one given again then wakes
+ * nothing (shortcut: upgrade GitLab). The state comes from the approvals read when it has one, and from the merge request
+ * otherwise, since the list that found it may be stale; a merged or closed one gets nothing. A failed read is recorded for
+ * `approvalProblems` and left for the next poll or sweep, so it does not hold back the notes.
  */
 async function wakeOnApprovals(ctx: SourceContext, gitlab: GitlabAccount, project: string, mr: Pick<MergeRequest, 'iid' | 'web_url' | 'state'>, signal?: AbortSignal): Promise<void> {
   const thread = mergeRequestThread(project, mr.iid)
   if (mr.state !== 'opened' || !wakeable(ctx, thread)) return forget(ctx, thread)
-  const stored = ctx.state.get(APPROVED(thread)) ?? { seen: {}, pending: [] }
-  const seen: Record<string, string> = {}
-  const pending = [...stored.pending]
+  const triggerId = (item: { user: number; approval: string }) => key('gitlab-approval', thread, String(item.user), item.approval)
+  const pending = [...ctx.state.get(PENDING(thread)) ?? []]
   try {
     const approvals = await json(ctx, ApprovalsSchema, `projects/${encode(project)}/merge_requests/${mr.iid}/approvals`, signal)
     for (const { user, approved_at } of approvals.approved_by) {
-      if (user.username.toLowerCase() === gitlab.login.toLowerCase()) continue
-      const approval = approved_at ?? stored.seen[user.id] ?? crypto.randomUUID()
-      seen[user.id] = approval
-      if (approval !== stored.seen[user.id]) pending.push({ user: user.id, username: user.username, approval })
+      const item = { user: user.id, username: user.username, approval: approved_at ?? 'approved' }
+      if (user.username.toLowerCase() !== gitlab.login.toLowerCase() && !ctx.triggers.get(triggerId(item)) && !pending.some(other => triggerId(other) === triggerId(item))) pending.push(item)
     }
     const state = pending.length ? approvals.state ?? (await json(ctx, MergeRequestDetailSchema, `projects/${encode(project)}/merge_requests/${mr.iid}`, signal)).state : 'opened'
     if (state !== 'opened') return forget(ctx, thread)
@@ -176,16 +174,16 @@ async function wakeOnApprovals(ctx: SourceContext, gitlab: GitlabAccount, projec
     return
   }
   setUnread(ctx, thread, undefined)
-  ctx.state.set(APPROVED(thread), { seen, pending })
+  ctx.state.set(PENDING(thread), pending.length ? pending : undefined)
   while (pending.length) {
     // Checked right before each hand-over: a ticket may have been stopped while the read or the previous one was awaited.
     if (!wakeable(ctx, thread)) return forget(ctx, thread)
-    const { user, username, approval } = pending[0]!
-    await ctx.receive({ id: key('gitlab-approval', thread, String(user), approval), source: SOURCE, threads: [{ source: SOURCE, id: thread }],
-      actor: { source: SOURCE, id: username }, human: true, at: new Date().toISOString(), url: mr.web_url,
-      text: `Merge request ${thread} (${mr.web_url}) was approved by @${username}.`, meta: { project, iid: mr.iid, kind: 'approval' } })
+    const item = pending[0]!
+    await ctx.receive({ id: triggerId(item), source: SOURCE, threads: [{ source: SOURCE, id: thread }],
+      actor: { source: SOURCE, id: item.username }, human: true, at: new Date().toISOString(), url: mr.web_url,
+      text: `Merge request ${thread} (${mr.web_url}) was approved by @${item.username}.`, meta: { project, iid: mr.iid, kind: 'approval' } })
     pending.shift()
-    ctx.state.set(APPROVED(thread), { seen, pending })
+    ctx.state.set(PENDING(thread), pending.length ? pending : undefined)
   }
 }
 /** Drops a merge request from the tracked open ones. */
@@ -274,21 +272,28 @@ export function healthTrigger(project: string, mr: MergeRequestDetail, problems:
     meta: { project, iid: mr.iid, kind: 'health', problems } }
 }
 /**
- * Forgets what is kept of the approvals of merge requests a complete sweep did not find among the tracked open ones: at once when
- * no ticket can be woken by them, and otherwise only when the merge request is read and no longer open (a failed read keeps it).
+ * The merge requests to keep watching among those the sweep did not list: all it watched when its list may be cut short, else
+ * those still read open that a ticket can be woken by, whose approvals it reads. A merge request outside the projects, gone
+ * (404), merged or closed, or with no such ticket, is dropped with what is kept of its approvals; one that could not be read stays.
  */
-async function reconcileApprovals(ctx: SourceContext, tracked: string[], signal?: AbortSignal): Promise<void> {
-  const threads = new Set([...ctx.state.keys(APPROVED).map(stored => stored.slice(APPROVED.prefix.length)), ...Object.keys(ctx.state.get(UNREAD) ?? {})])
-  for (const thread of threads) {
-    if (signal?.aborted) return
+async function unlisted(ctx: SourceContext, gitlab: GitlabAccount, tracked: string[], complete: boolean, signal?: AbortSignal): Promise<string[]> {
+  const watched = (ctx.state.get(OPEN) ?? []).filter(thread => !tracked.includes(thread))
+  if (!complete) return watched
+  const kept: string[] = []
+  const known = new Set([...watched, ...ctx.state.keys(PENDING).map(stored => stored.slice(PENDING.prefix.length)), ...Object.keys(ctx.state.get(UNREAD) ?? {})])
+  for (const thread of known) {
+    if (signal?.aborted) return watched
     if (tracked.includes(thread)) continue
-    if (wakeable(ctx, thread)) {
-      const at = thread.lastIndexOf('!')
-      const state = await json(ctx, MergeRequestDetailSchema, `projects/${encode(thread.slice(0, at))}/merge_requests/${thread.slice(at + 1)}`, signal).then(mr => mr.state, () => 'opened')
-      if (state === 'opened') continue
-    }
-    forget(ctx, thread)
+    const at = thread.lastIndexOf('!'), project = thread.slice(0, at)
+    if (!gitlab.repositories.some(item => item.path === project)) { forget(ctx, thread); continue }
+    const mr = await json(ctx, MergeRequestDetailSchema, `projects/${encode(project)}/merge_requests/${thread.slice(at + 1)}`, signal)
+      .catch((error: unknown) => error instanceof CliError && error.code === 404 ? null : undefined)
+    if (mr === undefined) { kept.push(thread); continue }
+    if (!mr || mr.state !== 'opened' || !wakeable(ctx, thread)) { forget(ctx, thread); continue }
+    kept.push(thread)
+    await wakeOnApprovals(ctx, gitlab, project, mr, signal)
   }
+  return kept
 }
 /**
  * Lists the agent's open merge requests in every project, at most every `HEALTH_EVERY_MS`, and hands a new problem state of
@@ -332,10 +337,7 @@ export async function checkMergeRequests(ctx: SourceContext, gitlab: GitlabAccou
   }
   if (!signal?.aborted) {
     ctx.state.set(CHECKED, new Date(now).toISOString())
-    if (complete) {
-      ctx.state.set(OPEN, tracked)
-      await reconcileApprovals(ctx, tracked, signal)
-    }
+    ctx.state.set(OPEN, [...new Set([...tracked, ...await unlisted(ctx, gitlab, tracked, complete, signal)])])
   }
   return handed
 }
