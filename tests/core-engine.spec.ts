@@ -259,6 +259,16 @@ describe('subscription fan-out', () => {
     expect(h.repo.tickets.get(ticketId)).toMatchObject({ ended: expect.anything(), undelivered: [] })
     expect(h.repo.tickets.get(ticketId)).not.toHaveProperty('delivery')
   })
+  it('delivers one human Trigger on a bound Thread to every ticket bound to it, resuming the ended one', async () => {
+    const h = harness()
+    const live = accepted(h).ticketId!, done = accepted(h, '2', 't2').ticketId!
+    h.engine.report(done, { state: 'ready', summary: 'done' })
+    for (const id of [live, done]) h.engine.bindThread(id, { source: 'gh', id: 'mr-1' }, true)
+    h.engine.receive(trigger('4', { source: 'gh', threads: [{ source: 'gh', id: 'mr-1' }], actor: guest }))
+    expect(h.repo.triggers.disposition('4')?.fanout.toSorted()).toEqual([live, done].toSorted())
+    expect(h.repo.tickets.get(done)!.ended).toBeUndefined()
+    expect(h.repo.tickets.get(live)!.inputs.some(input => input.kind === 'trigger' && input.triggerId === '4')).toBe(true)
+  })
   it('unsubscribing a thread stops fan-out until a new decision subscribes it', async () => {
     const h = harness()
     const decision = accepted(h)

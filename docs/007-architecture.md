@@ -372,7 +372,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
 | `src/sources/jira.ts` | The Jira kind and plugin entry, exported as `./jira-watch`: polls a JQL through dsh-atlassian-plugin's tools, and each issue that comes to match it is a Trigger; replies are issue comments |
 | `src/sources/gitlab.ts` | The GitLab kind and plugin entry, exported as `./gitlab-watch`: the host, projects and glab that make GitLab the forge instead of GitHub, and the loop that polls merge requests |
-| `src/sources/gitlab-mr.ts` | Merge request tracking: binds the agent's merge requests to Tickets by branch, passes their new notes on as Triggers (a worker's own reply as context only), and reports merges and closes |
+| `src/sources/gitlab-mr.ts` | Merge request tracking: binds the agent's merge requests to Tickets by branch, passes their new notes on as Triggers (a worker's own reply as context only), hands each new approver of an open merge request (not the agent account) to its Tickets once, kept in the store so a restart repeats nothing and an approval given again after a revoke wakes again, and reports merges and closes |
 | `src/sources/atlassian-export.ts` | Atlassian export: every 15 minutes, with no LLM, writes the Jira queries and Confluence page trees named in a local JSON config (`~/.config/dsh-superagent/atlassian-export.json`, or the `DSH_SUPERAGENT_ATLASSIAN_EXPORT` env var) to Markdown under its folder, then runs the config's optional reindex command in the background |
 | `src/sources/webhook.ts` | The optional webhook: a local HTTP listener, off until `webhook.json` enables it, whose authenticated POST makes the Jira Source poll at once (`Wake`); it binds 127.0.0.1 and reads nothing from the request body |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
@@ -443,7 +443,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
-| `tests/gitlab-mr.spec.ts` | GitLab merge request tracking: binding by branch, notes from first sight on, a worker's own reply, an ended or stopped Ticket, and a merge |
+| `tests/gitlab-mr.spec.ts` | GitLab merge request tracking: binding by branch, notes from first sight on, a worker's own reply, an ended or stopped Ticket, approvals (once per approver, across restarts and revokes), and a merge |
 | `tests/atlassian-export.spec.ts` | Atlassian export: the 15-minute gate, first versus incremental queries, file format and front matter, redaction, a missing or invalid config file, and a failed run |
 | `tests/webhook.spec.ts` | The webhook: 401 without the secret, 202 with it as a header or Bearer token, other methods and paths, the config file's checks, the listener's life cycle, and the poll wake |
 | `tests/guards.spec.ts` | The worker's own-issue guard and the main Session's schedule model guard |
