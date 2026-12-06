@@ -56,9 +56,8 @@ export class Engine {
     return this.repo.atomic(() => this.tickets.bind(ticketId, thread, own))
   }
   /**
-   * A Source's fact that a Thread closed, such as its pull request's merge, at the time it happened. An open ticket that
-   * follows it ends once it is done with the Threads it follows, unless work resumed since the close has not finished, or
-   * its worker took up a person's message the ticket decides after its latest report.
+   * Record a verified Thread close. An open ticket still needs to finish its followed Threads and any resumed or taken-up
+   * work. A merge additionally needs a ready report for current work; if work remains, the merge goes to the worker as an Input.
    */
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
     // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.

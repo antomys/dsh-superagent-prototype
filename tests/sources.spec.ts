@@ -414,6 +414,7 @@ describe('github source', () => {
     // A ticket that follows a PR moves to another only by its Executor's report.
     await observePull(h, agentsPull(10))
     expect(pullOf(h.store.tickets.get('t1')!)).toBe(9)
+    h.engine.report('t1', { state: 'ready', summary: 'PR ready' })
     expect(await observePull(h, endedPull(9, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t1')).toMatchObject({ ended: { by: 'executor', outcome: 'merged', at: '2026-09-02T00:00:00.000Z' } })
     expect(h.store.threads.get('github:9')?.subscriptions).toEqual(['t1'])
@@ -433,7 +434,7 @@ describe('github source', () => {
     expect(pullEndNotices(h.store.tickets.get('t1')!, request.text, 'acme/widgets').map(notice => notice.id)).toEqual(notices.map(notice => notice.id))
     h.store.close()
   })
-  it('keeps a ticket working on its other open PR when one of its PRs merges', async () => {
+  it('keeps a ticket working through both PR merges until its worker reports ready', async () => {
     const h = host()
     h.store.tickets.save({ id: 't3', title: 'three', decisionId: 'd3', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'feishu', id: MEMBER }, scope: '' }, channels: [], assignments: [{ id: 'a1', state: 'running', createdAt: '2026-09-01T00:00:00Z' }], inputs: [], undelivered: [], execution: execution('fix-3'), origin: { triggerId: 'x', triggerIds: [] }, createdAt: '2026-09-01T00:00:00Z', updatedAt: '2026-09-01T00:00:00Z' })
     expect(claimPull(h, 't3', agentsPull(21, 'agent/fix-3'))).toBeUndefined()
@@ -445,7 +446,14 @@ describe('github source', () => {
     expect(pullOf(h.store.tickets.get('t3')!)).toBe(21)
     expect(h.executor.stop).not.toHaveBeenCalled()
     expect(await observePull(h, endedPull(21, '2026-09-03T00:00:00Z'))).toBe(true)
-    expect(h.store.tickets.get('t3')).toMatchObject({ ended: { outcome: 'merged', at: '2026-09-03T00:00:00.000Z' } })
+    expect(await observePull(h, endedPull(21, '2026-09-03T00:00:00Z'))).toBe(true)
+    expect(h.store.tickets.get('t3')).toMatchObject({ inputs: [
+      { text: expect.stringMatching(/github:22.*merged/) }, { text: expect.stringMatching(/github:21.*merged/) },
+    ] })
+    expect(h.store.tickets.get('t3')!.ended).toBeUndefined()
+    expect(h.executor.stop).not.toHaveBeenCalled()
+    h.engine.report('t3', { state: 'ready', summary: 'Both PRs verified' })
+    expect(h.store.tickets.get('t3')).toMatchObject({ ended: { outcome: 'merged' } })
     // A PR's end is kept on the tickets that follow it, so binding and closing write no key-value record.
     expect(h.store.keys('github-')).toEqual([])
     h.store.close()
@@ -463,6 +471,7 @@ describe('github source', () => {
     h.store.tickets.save({ id: 't4', title: 'four', decisionId: 'd4', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'github', id: 'alice' }, scope: '' }, channels: [githubChannel(30, 'https://github.com/acme/widgets/pull/30#issuecomment-1')], assignments: [{ id: 'a1', state: 'running', createdAt: '2026-09-01T00:00:00Z' }], inputs: [], undelivered: [], execution: execution('fix-4'), origin: { triggerId: 'x', triggerIds: [] }, createdAt: '2026-09-01T00:00:00Z', updatedAt: '2026-09-01T00:00:00Z' })
     h.store.threads.save({ key: 'github:30', ref: { source: 'github', id: '30' }, createdAt: '', subscriptions: ['t4'], correlated: [], pending: [], meta: { number: 30, isPr: true } })
     expect(claimPull(h, 't4', agentsPull(31, 'agent/fix-4'))).toBeUndefined()
+    h.engine.report('t4', { state: 'ready', summary: 'PR ready' })
     expect(await observePull(h, endedPull(31, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t4')).toMatchObject({ ended: { outcome: 'merged' } })
     h.store.close()
@@ -569,7 +578,8 @@ describe('github source', () => {
     expect(h.receive.mock.calls.map(([trigger]) => trigger.meta)).toEqual([expect.objectContaining({ ci: true, revision: 1 })])
     routes['pulls/9'] = { ...pr, state: 'closed', merged: true, merged_at: '2026-09-09T00:00:00Z' }
     await pollRound(h)
-    expect(h.store.tickets.get('t9')).toMatchObject({ ended: { outcome: 'merged' } })
+    expect(h.store.tickets.get('t9')).toMatchObject({ follows: [{ thread: 'github:9', closed: { outcome: 'merged' } }] })
+    expect(h.store.tickets.get('t9')!.ended).toBeUndefined()
     h.store.close()
   })
   it('reads each notified Issue alone and reads a failed one again next round, from where it was', async () => {
@@ -945,7 +955,8 @@ describe('github source', () => {
     const source = commentTrigger({ id: 1, body: '@agent-bot fix', user: { login: 'alice' },
       html_url: 'https://github.com/acme/widgets/pull/30#issuecomment-1' }, { number: 30, isPr: true }, 'conversation', 'agent-bot')
     h.store.triggers.save(source)
-    h.store.tickets.save({ ...openTicket('t1'), execution: execution('fix-1'), origin: { triggerId: source.id, triggerIds: [source.id] } })
+    h.store.tickets.save({ ...openTicket('t1'), execution: execution('fix-1'), origin: { triggerId: source.id, triggerIds: [source.id] },
+      assignments: [{ id: 'a1', state: 'running', createdAt: '2026-09-01T00:00:00Z' }] })
     h.store.tickets.save({ ...openTicket('t2'), execution: execution('other-2'), ...pulled(41) })
     const agents = (number: number, ref: string, repo = 'acme/widgets'): Pull => ({ ...openPull(number), user: { login: 'agent-bot' },
       head: { sha: 'abc', ref, repo: { full_name: repo } } })
@@ -962,7 +973,8 @@ describe('github source', () => {
     expect(h.store.tickets.get('t1')).toMatchObject({ follows: [{ thread: 'github:30', own: false }, { thread: 'github:43', own: true }], channels: [] })
     expect(pullOf(h.store.tickets.get('t1')!)).toBe(43)
     expect(h.store.threads.get('github:43')).toMatchObject({ subscriptions: ['t1'], meta: { isPr: true, prAuthor: 'agent-bot' } })
-    // The PR the ticket started from is not one it opened: when its own PR merges, the ticket ends instead of following it.
+    // The PR the ticket started from is not one it opened: once ready, its own PR's merge ends it.
+    h.engine.report('t1', { state: 'ready', summary: 'PR ready' })
     expect(await observePull(h, endedPull(43, '2026-09-02T00:00:00Z'))).toBe(true)
     expect(h.store.tickets.get('t1')).toMatchObject({ ended: { outcome: 'merged' } })
     expect(claimPull(h, 't1', openPull(30))).toBe('Ticket ended because its PR was closed')

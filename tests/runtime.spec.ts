@@ -1435,27 +1435,31 @@ it('releases the database and the state directory lock when it fails to start, s
   expect(runtime.store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
 })
 
-it('tells the conversation that the PR merged when work a restart recovered ends with it later', async () => {
+it('keeps post-merge work open when the host restarts between two PR merges', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
-  // The host restarted with the worker mid-work: its Assignment starts again with a recovery note.
-  const before = runtime.store.tickets.get(ticket.id)!
-  runtime.engine.assignmentInterrupted(ticket.id, runningAssignment(before)!.id)
-  await runtime.idle()
-  expect(runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
-  // The PR merged before the restart; the recovered work goes on, and nothing is said yet.
-  const merged = { number: 42, state: 'closed', merged: true, merged_at: before.assignments[0]!.createdAt, html_url: 'https://github.com/acme/widgets/pull/42',
-    user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/x', repo: { full_name: 'acme/widgets' } } }
-  await observePull(runtime.context(githubKind), merged)
-  expect(runtime.store.tickets.get(ticket.id)).not.toHaveProperty('ended')
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'PRs open', pr_number: 41 })
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'PRs open', pr_number: 42 })
+  const merge = (number: number) => observePull(runtime.context(githubKind), { number, state: 'closed', merged: true,
+    merged_at: new Date().toISOString(), html_url: `https://github.com/acme/widgets/pull/${number}`,
+    user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/x', repo: { full_name: 'acme/widgets' } } })
+  await merge(41)
+  expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  const next = await restart()
+  await next.ready; await next.idle()
+  expect(next.store.tickets.get(ticket.id)).toMatchObject({ follows: [
+    { thread: 'github:41', closed: { outcome: 'merged' } }, { thread: 'github:42', own: true },
+  ] })
+  expect(next.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
+  await merge(42)
+  await next.idle()
+  expect(next.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(relays(sessionId)).toContainEqual({ text: expect.stringMatching(/github:42.*merged/) })
+  expect(next.store.threads.get('github:42')?.subscriptions).toEqual([ticket.id])
   const id = key('pr-terminal', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged')
-  expect(runtime.store.replyStatus(id)).toBeUndefined()
-  // Its ready report ends the ticket with the PR, and the conversation hears of the merge once.
+  expect(next.store.replyStatus(id)).toBeUndefined()
   await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Recovered and verified' })
-  expect(runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
-  expect(runtime.store.replyStatus(id)).toBeDefined()
-  // The report that ended the ticket was the worker's own: its turn is not cancelled inside that tool call.
-  expect(agents.get(sessionId)!.cancel).not.toHaveBeenCalled()
+  expect(next.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
+  expect(next.store.replyStatus(id)).toBeDefined()
 })
 
 it('restarts a worker that was mid-work when the host stopped with the recovery note, and records no end of its turn', async () => {

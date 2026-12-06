@@ -75,8 +75,8 @@ export class Tickets extends EnginePart {
     return ticket
   }
   /**
-   * Record that a Thread open tickets follow closed, and end each one done with its Threads (see `followsDone`), unless its
-   * work has not finished (see `unfinished`); such work ends the ticket once it reports ready.
+   * Record the close for each open ticket that follows the Thread. End it only once `followsDone` holds and work has
+   * finished (see `unfinished`). A merge still awaiting work reaches the worker as an Input.
    */
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
     const closed = threadKey(thread)
@@ -86,7 +86,12 @@ export class Tickets extends EnginePart {
       follow.closed = { at, outcome }
       this.repo.tickets.save(ticket)
       const done = this.followsDone(ticket)
-      if (!done || this.unfinished(ticket, at)) continue
+      const unfinished = this.unfinished(ticket, at, outcome === 'merged' || done?.outcome === 'merged')
+      if (unfinished && outcome === 'merged') {
+        this.addInput(ticket, { id: key('input', ticket.id, 'merged', closed, at), kind: 'note',
+          text: `Pull request ${closed} was merged. Continue any remaining ticket work and report its status.`, at: this.now() })
+      }
+      if (!done || unfinished) continue
       // Work resumed after the close and finished ends now.
       const resumed = Date.parse(latestAssignment(ticket)?.createdAt ?? '') > Date.parse(at)
       this.end(ticket.id, 'executor', done.outcome, resumed ? this.now() : done.at)
@@ -368,12 +373,13 @@ export class Tickets extends EnginePart {
     for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)
   }
   /**
-   * Whether a ticket's work has not finished at a close at `at`: its worker took up a person's message the ticket decides and
-   * has not reported other than progress, or ended a turn, since its Session took that message into a step, or work resumed
-   * after the close, whose Assignment started after it, has no ready report or Input arrived after that report; a Policy
-   * change asks for no work.
+   * A merge also needs a ready report for current work, not one from an Assignment since replaced.
+   * For any close, keep work the worker took up after its last report (other than progress) or turn end, and work resumed
+   * since the close that has not reported ready or received Inputs since that report.
    */
-  private unfinished(ticket: Ticket, at: string): boolean {
+  private unfinished(ticket: Ticket, at: string, requireReady: boolean): boolean {
+    if (requireReady && (latestReport(ticket)?.state !== 'ready'
+      || ticket.assignments.some(assignment => assignment.state !== 'ended' && !assignment.report))) return true
     const until = readUntil(ticket, false)
     const taken = this.triggersOf(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger' && !readBefore(input, until) ? [input.id] : []))
       .some(trigger => this.owners(trigger).includes(ticket.id) && this.takenUp(ticket, trigger))

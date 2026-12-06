@@ -744,7 +744,7 @@ describe('what a worker read', () => {
     })
     expect(h.candidates()).not.toContain(thanks.id)
   })
-  it('sends to Eval at a merge a message that reached the worker after its last step, which no step took before its turn ended', async () => {
+  it.each(['merged', 'closed'] as const)('sends a message no worker step took to Eval when a ticket ends as %s', async outcome => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
     h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
@@ -756,9 +756,13 @@ describe('what a worker read', () => {
     idle(one.sessionId)
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
     await later()
-    h.runtime.engine.threadClosed({ source: 'github', id: '7' }, 'merged', new Date().toISOString())
+    h.runtime.engine.threadClosed({ source: 'github', id: '7' }, outcome, new Date().toISOString())
+    if (outcome === 'merged') {
+      expect(ticket().ended).toBeUndefined()
+      await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Merge verified' })
+    }
     await h.runtime.pump(); await h.runtime.idle()
-    expect(ticket().ended).toMatchObject({ outcome: 'merged' })
+    expect(ticket().ended).toMatchObject({ outcome })
     expect(h.candidates()).toContain(thanks.id)
   })
 })
