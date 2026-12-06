@@ -23,9 +23,9 @@ const siteId = (site: string): string => site.trim().toLowerCase().replace(/^htt
  * The refusal for a call that comments on or transitions an issue the ticket does not belong to, `undefined` for any other call.
  * The issue must be named by its key: an id has no project to compare, so it is refused too. Any issue in a project of one of the
  * ticket's issues is allowed, on the Jira site the Source uses only: project keys are local to a site, so the call's cloudId must be
- * one of the Source's `sites` (its cloudId and/or host name, compared without case, scheme or trailing slash).
+ * the one `site` the Source reads with (its cloudId, else its host name; compared without case, scheme or trailing slash).
  */
-export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { name, arguments: input }: ToolCall, sites: readonly string[]): string | undefined {
+export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { name, arguments: input }: ToolCall, site: string): string | undefined {
   if (!ISSUE_TOOLS.includes(name)) return undefined
   const args = (input ?? {}) as { issueIdOrKey?: unknown; cloudId?: unknown }
   const tool = name.slice(ATLASSIAN.length)
@@ -38,9 +38,8 @@ export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { nam
   if (!projects.has(target.toUpperCase().split('-')[0]!)) {
     return `${tool} refused: ${target} is not in this ticket's project; a worker may act on ${where} only`
   }
-  const known = sites.map(siteId).filter(Boolean)
-  if (typeof args.cloudId !== 'string' || !known.includes(siteId(args.cloudId))) {
-    return `${tool} refused: pass the Jira site ${known.join(' or ') || '(not configured)'} as cloudId; a worker may act on the ticket's own Jira site only`
+  if (!siteId(site) || typeof args.cloudId !== 'string' || siteId(args.cloudId) !== siteId(site)) {
+    return `${tool} refused: pass the Jira site ${site.trim() || '(not configured)'} as cloudId; a worker may act on the ticket's own Jira site only`
   }
   return undefined
 }
