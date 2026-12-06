@@ -273,7 +273,7 @@ describe('GitLab merge request tracking', () => {
       expect(h.received.map(t => t.actor.id)).toEqual(['alice', 'alice'])
       expect(new Set(h.received.map(t => t.id)).size).toBe(2)
     })
-    it('names an approval GitLab gives no time for by its approver alone, so a reopen or a revoke and approve again wakes nothing more', async () => {
+    it('keeps quiet about an approval GitLab gives no time for across a close and reopen, and wakes again for one given again after a poll saw it revoked', async () => {
       const h = setup()
       h.approve(5, alice)
       await pollMergeRequests(h.ctx, gitlab, undefined)
@@ -281,11 +281,15 @@ describe('GitLab merge request tracking', () => {
       await pollMergeRequests(h.ctx, gitlab, past)
       h.set([mr(5, 'PROJ-1-wait-units-abc')])
       await pollMergeRequests(h.ctx, gitlab, past)
+      await pollMergeRequests(h.ctx, gitlab, past)
+      expect(h.received.map(t => t.actor.id)).toEqual(['alice'])
       h.approve(5)
       await pollMergeRequests(h.ctx, gitlab, past)
       h.approve(5, alice)
       await pollMergeRequests(h.ctx, gitlab, past)
-      expect(h.received.map(t => t.actor.id)).toEqual(['alice'])
+      await pollMergeRequests(h.ctx, gitlab, past)
+      expect(h.received.map(t => t.actor.id)).toEqual(['alice', 'alice'])
+      expect(new Set(h.received.map(t => t.id)).size).toBe(2)
     })
     it('replays a wake lost before the engine stored it, even when the approver revoked while the service was down', async () => {
       const h = setup()
@@ -415,23 +419,28 @@ describe('GitLab merge request tracking', () => {
         await checkMergeRequests(h.ctx, gitlab, undefined, after(2))
         expect(tracking(h.ctx)).toBe(false)
       })
-      it('adds the merge requests it finds to the tracked ones, and removes none, when its list may be cut short', async () => {
+      it('adds the merge requests it finds to the tracked ones, and still reads one its list may have cut off, when its list may be cut short', async () => {
         const h = fake([ticket('t1', 'done-abc', { ended: { by: 'executor' } } as never), ticket('t2', 'other-def', { ended: { by: 'executor' } } as never)])
         h.set([mr(7, 'PROJ-2-done-abc')])
         await pollMergeRequests(h.ctx, gitlab, undefined)
         // 50 full pages are all the sweep reads; the merge request it knows is beyond them.
         h.set([mr(8, 'PROJ-3-other-def'), ...Array.from({ length: 5000 }, (_, i) => mr(1000 + i, 'someone-' + i)), mr(7, 'PROJ-2-done-abc')])
+        h.approve(7, alice)
         await checkMergeRequests(h.ctx, gitlab, undefined, after(1))
         expect(open(h).sort()).toEqual(['dev/example-service!7', 'dev/example-service!8'])
+        expect(h.received.map(t => t.actor.id)).toEqual(['alice'])
       })
-      it('stops watching what is outside its projects or gone (404), and keeps what it could not read', async () => {
-        const h = fake([])
-        h.state.set('gitlab-mr-open', ['gone/project!1', 'dev/example-service!2', 'dev/example-service!3'])
+      it('stops watching what is outside its projects, gone (404) or has no ticket to wake, and keeps what it could not read for a ticket that can be woken', async () => {
+        const h = fake([ticket('t1', 'done-abc', { ended: { by: 'executor' } } as never)])
+        h.state.set('gitlab-mr-open', ['gone/project!1', 'dev/example-service!2', 'dev/example-service!3', 'dev/example-service!4'])
+        h.subscribe('gitlab:dev/example-service!2', 't1')
+        h.subscribe('gitlab:dev/example-service!3', 't1')
         const read = h.ctx.commands.withSignal
         h.ctx.commands.withSignal = () => ({ glab: async (args: string[]) => {
           const path = args.at(-1)!
           if (path.endsWith('merge_requests/2')) throw new CliError('404 Not Found', 404)
           if (path.endsWith('merge_requests/3')) throw new CliError('502 Bad Gateway', 502)
+          if (path.endsWith('merge_requests/4')) throw new Error('read although no ticket can be woken')
           return read().glab(args)
         } }) as never
         h.set([])
