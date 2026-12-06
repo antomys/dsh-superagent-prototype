@@ -5,26 +5,15 @@ let h: Host
 beforeEach(async () => { h = await startRuntime() })
 afterEach(async () => { await h.stop() })
 
-/** What a DSH whose Session controller cannot tell its own query error answers for a Session that does not exist. */
 const remoteError = (code: string, message: string) => ({ error: Object.assign(new Error(message), { name: 'RemoteError', code }) })
-const resumeFailed = (id: string) => remoteError('gateway/internal', `resume failed for session "${id}": SessionQueryError: session "${id}" not found`)
 
-it('creates a worker Session that DSH reports missing as a failed resume', async () => {
-  h.controller.resolveAgent.mockImplementation(async (id: string) => h.agents.has(id) ? { agent: h.agents.get(id) } : resumeFailed(id))
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot fix the regression'))
-  await h.runtime.idle()
-  expect(h.controller.create).toHaveBeenCalledWith(expect.objectContaining({ sessionId }))
-  expect(h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId)).toBe(true)
-  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report?.state).not.toBe('failed')
-})
-
-it('still fails a launch on another resume error, and creates nothing', async () => {
+it('fails a launch and creates nothing when resolving answers anything but session/not-found, as a split DSH install does', async () => {
   h.controller.resolveAgent.mockImplementation(async (id: string) => h.agents.has(id) ? { agent: h.agents.get(id) }
-    : remoteError('gateway/internal', `resume failed for session "${id}": Error: disk on fire`))
+    : remoteError('gateway/internal', `resume failed for session "${id}": SessionQueryError: session "${id}" not found`))
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot fix the regression'))
   await h.runtime.idle()
   expect(h.controller.create).not.toHaveBeenCalledWith(expect.objectContaining({ sessionId: `worker-${ticket.id}` }))
-  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('disk on fire') })
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('resume failed') })
 })
 
 it('takes a deleted worker Session\'s id out of the archive before creating it again, so its turns are not blocked', async () => {

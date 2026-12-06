@@ -447,7 +447,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/atlassian-export.spec.ts` | Atlassian export: the 15-minute gate, first versus incremental queries, file format and front matter, redaction, a missing or invalid config file, and a failed run |
 | `tests/webhook.spec.ts` | The webhook: 401 without the secret, 202 with it as a header or Bearer token, other methods and paths, the config file's checks, the listener's life cycle, and the poll wake |
 | `tests/guards.spec.ts` | The worker's own-issue guard and the main Session's schedule model guard |
-| `tests/missing-session.spec.ts` | A missing or deleted worker Session is created afresh, also when DSH reports it as a failed resume or still archives its id, and a transcript reads on a DSH without `inspect` |
+| `tests/missing-session.spec.ts` | A deleted worker Session whose id is still archived is unarchived before it is created afresh, any resume error other than not found fails the launch, and a transcript reads on a DSH without `inspect` |
 | `tests/jira.spec.ts` | The Jira Source: the first poll's baseline, a Trigger each time an issue comes to match the JQL, and the Trigger's actor, address and link |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/switch-build.spec.ts` | `scripts/switch-build`: a switch to a ref and back, installing only when the lockfile changed, and its refusals |
