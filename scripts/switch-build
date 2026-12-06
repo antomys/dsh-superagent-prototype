@@ -81,9 +81,10 @@ run() { printf '+ %s\n' "$*"; [ "$DRY" = 1 ] || "$@"; }
 
 # Keep what lib/ holds now, as the last resort if the running build cannot be rebuilt after a failed build. From here until
 # lib/ is usable again a guard exists; while it does, lib.saved may be the only good build, so no switch starts.
-GUARD="$STATE/switch-incomplete"
-[ ! -e "$GUARD" ] || { echo "an earlier switch left lib/ unusable: copy $STATE/lib.saved to $ROOT/lib, then remove $GUARD" >&2; exit 1; }
-rm -rf "$STATE/lib.saved"; [ ! -d lib ] || cp -a lib "$STATE/lib.saved"
+# Guard and copy belong to the checkout's lib/, which every profile shares, like the lock.
+GUARD="$CONTROL/switch-incomplete" SAVED="$CONTROL/lib.saved"
+[ ! -e "$GUARD" ] || { echo "an earlier switch left lib/ unusable: copy $SAVED to $ROOT/lib, then remove $GUARD" >&2; exit 1; }
+rm -rf "$SAVED"; [ ! -d lib ] || cp -a lib "$SAVED"
 touch "$GUARD" 2>/dev/null && [ -e "$GUARD" ] || { echo "cannot create $GUARD (disk full?); nothing was changed" >&2; exit 1; }
 [ "${first:-0}" = 0 ] || put "$STATE/running" "$run_sha $run_branch" || { rm -f "$GUARD"; echo "cannot write $STATE/running (disk full?); nothing was changed" >&2; exit 1; }
 # After a failed build: the running build's checkout, dependencies and lib/, rebuilt, so all three match it.
@@ -97,17 +98,19 @@ restore() {
   # Rebuild only on the running build's checkout and dependencies; otherwise lib/ from before the switch comes back.
   [ ${#failed[@]} != 0 ] || pnpm build >&2 || failed+=("pnpm build")
   if [ ${#failed[@]} != 0 ]; then
-    { rm -rf lib && { [ ! -d "$STATE/lib.saved" ] || cp -a "$STATE/lib.saved" lib; }; } || failed+=("lib/ restore")
+    { rm -rf lib && { [ ! -d "$SAVED" ] || cp -a "$SAVED" lib; }; } || failed+=("lib/ restore")
   fi
   # lib/ is usable again unless its restore failed; only then does the guard stay.
   [[ " ${failed[*]-} " == *" lib/ restore "* ]] || rm -f "$GUARD" || failed+=("removing $GUARD")
   if [ ${#failed[@]} = 0 ]; then echo "the checkout, dependencies and lib/ are those of ${run_sha:0:10} again; the service was not touched" >&2
-  elif [ -e "$GUARD" ]; then echo "could not put back: ${failed[*]}. lib/ may be INCOMPLETE; the build from before the switch is in $STATE/lib.saved: copy it to $ROOT/lib before the service restarts, then remove $GUARD" >&2
-  else echo "could not put back: ${failed[*]}; lib/ from before the switch is back, and kept in $STATE/lib.saved; the service was not touched" >&2; fi
+  elif [ -e "$GUARD" ]; then echo "could not put back: ${failed[*]}. lib/ may be INCOMPLETE; the build from before the switch is in $SAVED: copy it to $ROOT/lib before the service restarts, then remove $GUARD" >&2
+  else echo "could not put back: ${failed[*]}; lib/ from before the switch is back, and kept in $SAVED; the service was not touched" >&2; fi
 }
+# Check out the branch while it still points at the commit, else the commit itself. Resolved before the trap is armed: a
+# failing command substitution would run the trap in its subshell (errtrace).
+tip=$(git rev-parse --verify --quiet "refs/heads/${to_branch:-~}" || true)
 trap 'restore; exit 1' ERR
-# Check out the branch while it still points at the commit, else the commit itself.
-if [ -n "$to_branch" ] && [ "$(git rev-parse "refs/heads/$to_branch")" = "$to_sha" ]; then run git checkout --quiet "$to_branch"
+if [ -n "$to_branch" ] && [ "$tip" = "$to_sha" ]; then run git checkout --quiet "$to_branch"
 else run git checkout --quiet --detach "$to_sha"; fi
 run pnpm install --frozen-lockfile
 run pnpm build

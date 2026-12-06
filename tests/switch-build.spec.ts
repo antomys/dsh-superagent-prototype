@@ -1,6 +1,6 @@
 /** Tests for scripts/switch-build in a temporary git checkout with stubbed pnpm and scripts/dsh-superagent. */
-import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { existsSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
@@ -29,6 +29,8 @@ const SCRIPT = readFileSync(join(import.meta.dirname, '..', 'scripts', 'switch-b
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'switch build '))
   mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'bin'))
+  // Run under macOS's own bash 3.2, which `env bash` finds when no newer bash is installed.
+  if (existsSync('/bin/bash')) symlinkSync('/bin/bash', join(root, 'bin', 'bash'))
   // The service script logs; it fails when the commit holds `restart-fails`.
   writeFileSync(join(root, 'scripts', 'dsh-superagent'),
     `#!/bin/sh\necho "service $*" >> '${root}/calls.log'\n[ "$3" = restart ] && [ -f '${root}/restart-fails' ] && exit 1\nexit 0\n`, { mode: 0o755 })
@@ -108,6 +110,16 @@ it('rolls back to the build before a failed first switch and its retry, and alwa
   expect([record('running'), record('previous')]).toEqual([b, a])
   launcher('--rollback')
   expect(built()).toBe(short(a))
+  // A recorded branch that was deleted since: the switch checks out its commit, without any recovery.
+  git('branch', '-q', 'gone', b)
+  launcher('gone')
+  git('checkout', '-q', '--detach'); git('branch', '-q', '-D', 'gone')
+  launcher('--rollback')
+  const back = spawnSync(join(root, '.artifacts', 'control', 'switch-build'), ['--rollback'], { cwd: root, encoding: 'utf8', env: env() })
+  expect([back.status, back.stdout + back.stderr]).toEqual([0, expect.not.stringMatching(/build failed/)])
+  expect([git('rev-parse', 'HEAD'), built()]).toEqual([b, short(b)])
+  expect(existsSync(join(root, '.artifacts', 'control', 'switch-incomplete'))).toBe(false)
+  launcher(a)
   // a runs; a switch to b fails at the restart, so recovering a restarts it instead of reporting success.
   writeFileSync(join(root, 'restart-fails'), '')
   expect(() => launcher(b)).toThrow(/restart exited 1/)
@@ -115,7 +127,7 @@ it('rolls back to the build before a failed first switch and its retry, and alwa
   writeFileSync(join(root, 'calls.log'), '')
   launcher(a)
   expect(calls()).toContain('service --profile superagent restart')
-  expect([record('running'), record('previous')]).toEqual([a, b])
+  expect([record('running'), record('previous')]).toEqual([a, `${b} gone`])
 }, 60_000)
 
 it('puts back the checkout, lib and dependencies after a failed build, and reports a failed restart with the status', async () => {
@@ -141,9 +153,11 @@ it('puts back the checkout, lib and dependencies after a failed build, and repor
   expect(() => launcher('main')).toThrow(/lib\/ may be INCOMPLETE/)
   rmSync(join(root, 'cp-fails')); rmSync(join(root, 'install-fails'))
   expect(() => launcher('main')).toThrow(/an earlier switch left lib\/ unusable/)
-  const saved = join(root, '.artifacts', 'control', 'profiles', 'superagent', 'lib.saved')
+  // The guard belongs to the shared lib/, so another profile is refused too.
+  expect(() => launcher('--profile', 'other', '--from', a, a)).toThrow(/an earlier switch left lib\/ unusable/)
+  const saved = join(root, '.artifacts', 'control', 'lib.saved')
   expect(readFileSync(join(saved, 'built.txt'), 'utf8')).toBe('the running artifact\n')
-  execFileSync('/bin/cp', ['-a', saved, join(root, 'lib')]); rmSync(join(root, '.artifacts', 'control', 'profiles', 'superagent', 'switch-incomplete'))
+  execFileSync('/bin/cp', ['-a', saved, join(root, 'lib')]); rmSync(join(root, '.artifacts', 'control', 'switch-incomplete'))
   git('checkout', '-q', 'main'); git('rm', '-q', 'build-fails')
   const c = commit('c', { 'src.txt': 'c' })
   git('checkout', '-q', a)
@@ -173,7 +187,7 @@ it('refuses a bad profile, uncommitted changes, an unknown ref and a rollback wi
   writeFileSync(join(root, 'mv-fails'), '')
   expect(() => switchBuild('--from', a, 'HEAD~1')).toThrow(/cannot write .*running .*nothing was changed/)
   const state = join(root, '.artifacts', 'control', 'profiles', 'superagent')
-  expect([existsSync(join(state, 'running')), existsSync(join(state, 'switch-incomplete')), calls()]).toEqual([false, false, []])
+  expect([existsSync(join(state, 'running')), existsSync(join(root, '.artifacts', 'control', 'switch-incomplete')), calls()]).toEqual([false, false, []])
   rmSync(join(root, 'mv-fails'))
   expect(switchBuild('--dry-run', '--from', a, a)).toContain('+ pnpm build')
   // A record that names no commit is refused before anything changes.
