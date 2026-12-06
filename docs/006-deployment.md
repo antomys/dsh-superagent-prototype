@@ -121,6 +121,10 @@ scripts/dsh-superagent status
 
 A Source that is still starting counts as normal operation. So does a Feishu bot that setup could not check.
 
+### Switch the build
+
+When the profile links this checkout, its `lib/` is the running build. `scripts/switch-build <ref>` checks out a branch, tag or commit, installs dependencies when the lockfile changed, builds, and restarts the service. `scripts/switch-build --rollback` does the same for the build that ran before, so a second rollback goes forward again. Both take `--profile`, `--no-restart` and `--dry-run`, and refuse to run with uncommitted changes.
+
 `status` returns failed parts and their details under `errors`, and setup requirements under `setup`. `start` and `restart` print those problems as lines; they exit 1 if the service never comes up. Only an intentional `stop` pauses automatic recovery.
 
 Each profile stores logs and control files under `.artifacts/`:

@@ -450,6 +450,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/missing-session.spec.ts` | A missing or deleted worker Session is created afresh, also when DSH reports it as a failed resume or still archives its id, and a transcript reads on a DSH without `inspect` |
 | `tests/jira.spec.ts` | The Jira Source: the first poll's baseline, a Trigger each time an issue comes to match the JQL, and the Trigger's actor, address and link |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
+| `tests/switch-build.spec.ts` | `scripts/switch-build`: a switch to a ref and back, installing only when the lockfile changed, and its refusals |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
