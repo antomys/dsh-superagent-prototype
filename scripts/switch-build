@@ -9,8 +9,8 @@
 # records the build the service runs (set after each restart it does; the first use names it with --from, since the
 # checkout may already be elsewhere) and the one before,
 # which --rollback goes to; a second --rollback goes forward again. It always builds and restarts, also the build that
-# runs, so it never reports success for a stopped service, and runs pnpm install --frozen-lockfile before each build. A
-# failed build puts the checkout, lib/ and node_modules back.
+# runs, so it never reports success for a stopped service, and runs pnpm install --frozen-lockfile before each build. After
+# a failed build it checks out, installs and rebuilds the running build, so the checkout, node_modules and lib/ match it.
 set -Eeuo pipefail
 ROOT=${SWITCH_BUILD_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 [ -f "$ROOT/package.json" ] || ROOT=$(cd "$(dirname "$0")/../.." && pwd)   # run as .artifacts/control/switch-build
@@ -75,24 +75,25 @@ echo "switching $PROFILE from ${run_branch:-detached} ${run_sha:0:10} to ${to_br
 run() { printf '+ %s\n' "$*"; [ "$DRY" = 1 ] || "$@"; }
 [ "$DRY" = 1 ] && { echo "+ git checkout ${to_branch:-$to_sha}"; echo "+ pnpm install --frozen-lockfile"; echo "+ pnpm build"; echo "+ scripts/dsh-superagent --profile $PROFILE restart"; exit 0; }
 
-# Keep what lib/ holds now, to put back if the build fails.
+# Keep what lib/ holds now, as the last resort if the running build cannot be rebuilt after a failed build.
 rm -rf "$STATE/lib.saved"; [ -d lib ] && cp -a lib "$STATE/lib.saved"
-installed=0
+# After a failed build: the running build's checkout, dependencies and lib/, rebuilt, so all three match it.
 restore() {
   set +e; trap - ERR
   local failed=()
-  echo "build failed; putting back ${head_branch:-$head_sha} and its lib/" >&2
-  { git checkout --quiet --force "${head_branch:-$head_sha}" 2>/dev/null || git checkout --quiet --force --detach "$head_sha"; } || failed+=(checkout)
-  { rm -rf lib && { [ ! -d "$STATE/lib.saved" ] || cp -a "$STATE/lib.saved" lib; }; } || failed+=(lib)
-  if [ "$installed" = 1 ]; then pnpm install --frozen-lockfile >&2 || failed+=("pnpm install"); fi
-  if [ ${#failed[@]} = 0 ]; then echo "the checkout, lib/ and dependencies are as before; the service was not touched" >&2
-  else echo "could not put back: ${failed[*]}. The old lib/ is kept in $STATE/lib.saved; the service was not touched" >&2; fi
+  echo "build failed; putting back the running build ${run_sha:0:10}" >&2
+  { [ -n "$run_branch" ] && [ "$(git rev-parse "refs/heads/$run_branch" 2>/dev/null)" = "$run_sha" ] && git checkout --quiet --force "$run_branch" \
+    || git checkout --quiet --force --detach "$run_sha"; } || failed+=(checkout)
+  pnpm install --frozen-lockfile >&2 || failed+=("pnpm install")
+  if ! pnpm build >&2; then failed+=("pnpm build"); rm -rf lib; [ ! -d "$STATE/lib.saved" ] || cp -a "$STATE/lib.saved" lib; fi
+  if [ ${#failed[@]} = 0 ]; then echo "the checkout, dependencies and lib/ are those of ${run_sha:0:10} again; the service was not touched" >&2
+  else echo "could not put back: ${failed[*]}. lib/ before the switch is kept in $STATE/lib.saved; the service was not touched" >&2; fi
 }
 trap 'restore; exit 1' ERR
 # Check out the branch while it still points at the commit, else the commit itself.
 if [ -n "$to_branch" ] && [ "$(git rev-parse "refs/heads/$to_branch")" = "$to_sha" ]; then run git checkout --quiet "$to_branch"
 else run git checkout --quiet --detach "$to_sha"; fi
-installed=1; run pnpm install --frozen-lockfile
+run pnpm install --frozen-lockfile
 run pnpm build
 trap - ERR
 echo "$to_sha" > "$STATE/built"

@@ -36,10 +36,11 @@ beforeEach(() => {
   writeFileSync(join(root, 'bin', 'pnpm'), `#!/bin/sh
 sha=$(git rev-parse --short HEAD); echo "pnpm $* at $sha" >> '${root}/calls.log'
 [ "$1" = install ] && [ -f '${root}/install-fails' ] && exit 1
+[ "$1" = install ] && { mkdir -p node_modules; cp pnpm-lock.yaml node_modules/lock.txt 2>/dev/null; }
 [ "$1" = build ] || exit 0
 rm -rf lib; mkdir lib; [ -f build-fails ] && exit 1
 echo "$sha" > lib/built.txt\n`, { mode: 0o755 })
-  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nrestart-fails\ninstall-fails\n')
+  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nnode_modules\nrestart-fails\ninstall-fails\n')
   git('init', '-q', '-b', 'main')
 })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
@@ -81,6 +82,13 @@ it('records the build --from names on first use, so a checkout already moved to 
   expect([git('rev-parse', 'HEAD'), built()]).toEqual([a, short(a)])
 }, 60_000)
 
+it('puts back the --from build\'s checkout, dependencies and lib after a failed first switch from a moved checkout', async () => {
+  const a = commit('a', { 'package.json': '{}', 'pnpm-lock.yaml': 'v1' })
+  commit('b', { 'scripts/switch-build': SCRIPT, 'pnpm-lock.yaml': 'v2', 'build-fails': '' })
+  expect(() => switchBuild('--from', a, 'HEAD')).toThrow(/putting back the running build/)
+  expect([git('rev-parse', 'HEAD'), readFileSync(join(root, 'node_modules', 'lock.txt'), 'utf8'), built()]).toEqual([a, 'v1', short(a)])
+}, 60_000)
+
 it('rolls back to the build before a failed first switch and its retry, and always restarts after a failed restart', async () => {
   const a = commit('a', { 'package.json': '{}', 'scripts/switch-build': SCRIPT })
   const b = commit('b', { 'src.txt': 'b' })
@@ -112,8 +120,8 @@ it('puts back the checkout, lib and dependencies after a failed build, and repor
   writeFileSync(join(root, 'calls.log'), '')
   expect(() => launcher('main')).toThrow(/build failed; putting back/)
   expect([git('rev-parse', 'HEAD'), built(), record('running')]).toEqual([a, short(a), a])
-  // Dependencies are installed again for the commit put back.
-  expect(calls().at(-1)).toBe(`pnpm install --frozen-lockfile at ${short(a)}`)
+  // The running build's dependencies are installed again and it is rebuilt.
+  expect(calls().slice(-2)).toEqual([`pnpm install --frozen-lockfile at ${short(a)}`, `pnpm build at ${short(a)}`])
   // When the install for the target and the one for the commit put back both fail, lib/ is still put back and the failure named.
   writeFileSync(join(root, 'install-fails'), '')
   expect(() => launcher('main')).toThrow(/could not put back: pnpm install/)
