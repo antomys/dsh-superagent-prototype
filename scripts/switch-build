@@ -44,6 +44,9 @@ done
 
 STATE="$CONTROL/profiles/$PROFILE"
 mkdir -p "$STATE"
+# Records are written whole or not at all, and read back only as commits that exist.
+put() { printf '%s\n' "$2" > "$1.tmp.$$" && mv "$1.tmp.$$" "$1" || { rm -f "$1.tmp.$$"; return 1; }; }
+commit_of() { [ -n "$1" ] && git rev-parse --verify --quiet "$1^{commit}" >/dev/null; }
 # One switch at a time per checkout: they share lib/ and node_modules.
 mkdir "$CONTROL/switch.lock" 2>/dev/null || { echo "another switch runs (or crashed: remove $CONTROL/switch.lock)" >&2; exit 1; }
 trap 'rmdir "$CONTROL/switch.lock" 2>/dev/null || true' EXIT
@@ -56,6 +59,7 @@ head_sha=$(git rev-parse HEAD) head_branch=$(git symbolic-ref --quiet --short HE
 if [ -f "$STATE/running" ]; then
   [ -z "$FROM" ] || { echo "--from is for the first use only; the running build is recorded in $STATE/running" >&2; exit 2; }
   read -r run_sha run_branch < "$STATE/running" || true
+  commit_of "${run_sha:-}" || { echo "$STATE/running holds no commit; fix or remove it (then use --from)" >&2; exit 1; }
 else
   [ -n "$FROM" ] || { echo "first use for $PROFILE: name the build the service runs now with --from <ref>" >&2; exit 2; }
   run_sha=$(git rev-parse --verify --quiet "$FROM^{commit}") || { echo "unknown ref $FROM" >&2; exit 1; }
@@ -65,6 +69,7 @@ fi
 if [ "$ROLLBACK" = 1 ]; then
   [ -f "$STATE/previous" ] || { echo "no previous build recorded in $STATE/previous" >&2; exit 1; }
   read -r to_sha to_branch < "$STATE/previous" || true
+  commit_of "${to_sha:-}" || { echo "$STATE/previous holds no commit; fix or remove it" >&2; exit 1; }
 else
   to_sha=$(git rev-parse --verify --quiet "$REF^{commit}") || { echo "unknown ref $REF" >&2; exit 1; }
   to_branch=$(git show-ref --verify --quiet "refs/heads/$REF" && echo "$REF" || true)
@@ -80,7 +85,7 @@ GUARD="$STATE/switch-incomplete"
 [ ! -e "$GUARD" ] || { echo "an earlier switch left lib/ unusable: copy $STATE/lib.saved to $ROOT/lib, then remove $GUARD" >&2; exit 1; }
 rm -rf "$STATE/lib.saved"; [ ! -d lib ] || cp -a lib "$STATE/lib.saved"
 touch "$GUARD" 2>/dev/null && [ -e "$GUARD" ] || { echo "cannot create $GUARD (disk full?); nothing was changed" >&2; exit 1; }
-[ "${first:-0}" = 0 ] || echo "$run_sha $run_branch" > "$STATE/running"
+[ "${first:-0}" = 0 ] || put "$STATE/running" "$run_sha $run_branch" || { rm -f "$GUARD"; echo "cannot write $STATE/running (disk full?); nothing was changed" >&2; exit 1; }
 # After a failed build: the running build's checkout, dependencies and lib/, rebuilt, so all three match it.
 restore() {
   set +e; trap - ERR
@@ -108,7 +113,7 @@ run pnpm install --frozen-lockfile
 run pnpm build
 trap - ERR
 rm -f "$GUARD"
-echo "$to_sha" > "$STATE/built"
+put "$STATE/built" "$to_sha" || true
 
 code=0; run "$ROOT/scripts/dsh-superagent" --profile "$PROFILE" restart || code=$?
 # 2 and 3: the service runs the new build but a part needs a person.
@@ -119,7 +124,7 @@ if [ "$code" != 0 ] && [ "$code" != 2 ] && [ "$code" != 3 ]; then
   exit 1
 fi
 # A restart of the build that runs keeps the rollback target.
-[ "$to_sha" = "$run_sha" ] || echo "$run_sha $run_branch" > "$STATE/previous"
-echo "$to_sha $to_branch" > "$STATE/running"
+{ [ "$to_sha" = "$run_sha" ] || put "$STATE/previous" "$run_sha $run_branch"; } && put "$STATE/running" "$to_sha $to_branch" \
+  || { echo "$PROFILE runs ${to_sha:0:10}, but its records could not be written (disk full?): $STATE/running and previous may still name ${run_sha:0:10}" >&2; exit 1; }
 echo "$PROFILE runs ${to_sha:0:10}. Back: $LAUNCHER --profile $PROFILE --rollback"
 exit "$code"

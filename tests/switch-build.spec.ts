@@ -40,11 +40,13 @@ sha=$(git rev-parse --short HEAD); echo "pnpm $* at $sha" >> '${root}/calls.log'
 [ "$1" = build ] || exit 0
 rm -rf lib; mkdir lib; [ -f build-fails ] && exit 1
 echo "$sha" > lib/built.txt\n`, { mode: 0o755 })
+  // mv fails onto a `running` record while `mv-fails` exists, as on a full disk.
+  writeFileSync(join(root, 'bin', 'mv'), `#!/bin/sh\ncase "$2" in */running) [ -f '${root}/mv-fails' ] && exit 1;; esac\nexec /bin/mv "$@"\n`, { mode: 0o755 })
   // touch fails while `touch-fails` exists, as on a full disk.
   writeFileSync(join(root, 'bin', 'touch'), `#!/bin/sh\n[ -f '${root}/touch-fails' ] && exit 1\nexec /usr/bin/touch "$@"\n`, { mode: 0o755 })
   // cp fails copying the saved build back while `cp-fails` exists.
   writeFileSync(join(root, 'bin', 'cp'), `#!/bin/sh\ncase "$*" in *"lib.saved lib") [ -f '${root}/cp-fails' ] && exit 1;; esac\nexec /bin/cp "$@"\n`, { mode: 0o755 })
-  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nnode_modules\nrestart-fails\ninstall-fails\ncp-fails\ntouch-fails\n')
+  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nnode_modules\nrestart-fails\ninstall-fails\ncp-fails\ntouch-fails\nmv-fails\n')
   git('init', '-q', '-b', 'main')
 })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
@@ -167,6 +169,16 @@ it('refuses a bad profile, uncommitted changes, an unknown ref and a rollback wi
   expect(() => switchBuild('--from', a, 'HEAD~1')).toThrow(/cannot create .*switch-incomplete .*nothing was changed/)
   expect([git('symbolic-ref', '--short', 'HEAD'), calls()]).toEqual(['main', []])
   rmSync(join(root, 'touch-fails'))
+  // A first record that cannot be written leaves nothing behind, so --from works on the retry.
+  writeFileSync(join(root, 'mv-fails'), '')
+  expect(() => switchBuild('--from', a, 'HEAD~1')).toThrow(/cannot write .*running .*nothing was changed/)
+  const state = join(root, '.artifacts', 'control', 'profiles', 'superagent')
+  expect([existsSync(join(state, 'running')), existsSync(join(state, 'switch-incomplete')), calls()]).toEqual([false, false, []])
+  rmSync(join(root, 'mv-fails'))
   expect(switchBuild('--dry-run', '--from', a, a)).toContain('+ pnpm build')
+  // A record that names no commit is refused before anything changes.
+  writeFileSync(join(state, 'running'), '\n')
+  expect(() => switchBuild(a)).toThrow(/running holds no commit/)
+  rmSync(join(state, 'running'))
   expect([git('symbolic-ref', '--short', 'HEAD'), calls()]).toEqual(['main', []])
 }, 60_000)
