@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { foreignIssue, ownCommentOnly, postedComment, scheduleModel, scheduleDefaultModel, ticketIssues } from '../src/app/guards.ts'
+import { foreignIssue, postedComment, scheduleModel, scheduleDefaultModel, ticketIssues } from '../src/app/guards.ts'
 
 const ticket = { channels: [{ source: 'jira', thread: 'jira:ABC-1', address: { key: 'ABC-1' } }, { source: 'gitlab', thread: 'gitlab:x', address: { key: 'x' } }],
   follows: [{ thread: 'jira:DEF-2', own: false }] }
@@ -104,17 +104,5 @@ describe('postedComment', () => {
   it('names nothing for an edit of an existing comment, which does not make it the worker\'s', () => {
     const edit = { name: 'mcp__atlassian__addCommentToJiraIssue', arguments: { cloudId: SITE, issueIdOrKey: 'ABC-1', commentBody: 'hi', commentId: '10042' } }
     expect(postedComment(edit, text('{"id":"10042"}'))).toBeUndefined()
-  })
-})
-
-describe('ownCommentOnly', () => {
-  const edit = (commentId: unknown) => ({ name: 'mcp__atlassian__addCommentToJiraIssue', arguments: { cloudId: SITE, issueIdOrKey: 'ABC-1', commentBody: 'hi', commentId } })
-  it('refuses an edit of a comment no worker posted, and lets a new comment, a worker\'s own edit and other tools through', () => {
-    const owned = (id: string) => id === '7'
-    expect(ownCommentOnly(edit('9'), owned)).toMatch(/refused.*comment 9/)
-    expect(ownCommentOnly(edit(9), owned)).toMatch(/refused/)
-    expect(ownCommentOnly(edit('7'), owned)).toBeUndefined()
-    expect(ownCommentOnly(comment('ABC-1'), owned)).toBeUndefined()
-    expect(ownCommentOnly(move('ABC-1'), owned)).toBeUndefined()
   })
 })

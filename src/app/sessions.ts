@@ -20,7 +20,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
-import { foreignIssue, ownCommentOnly, postedComment, scheduleDefaultModel, scheduleModel } from './guards.ts'
+import { foreignIssue, postedComment, scheduleDefaultModel, scheduleModel } from './guards.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -350,22 +350,19 @@ export class Sessions {
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const jiraSite = (): string => {
-      const jira = store.settings().sources.jira?.config as { cloudId?: string; site?: string } | undefined
-      return jira?.cloudId || jira?.site || ''
-    }
     const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
-      const site = jiraSite()
-      return foreignIssue(current, execution, site) ?? ownCommentOnly(execution, id => store.get(KV.jira.worker(site, id)) === true)
+      const jira = store.settings().sources.jira?.config as { cloudId?: string; site?: string } | undefined
+      return foreignIssue(current, execution, jira?.cloudId || jira?.site || '')
     }),
     // A worker comments as the person the deployment acts as; recording the comment keeps the Jira Source from reading it back
-    // as that person's message, on whichever issue it was posted (see `pollComments`).
+    // as that person's message, on whichever issue it was posted (see `pollComments`). The marker names the site the call
+    // targeted, which the guard held to the Source's site, not the site the settings name by the time the call returns.
     agent.ctx.on('tools/result', (execution, result) => {
-      const id = postedComment(execution, result)
-      if (id) store.set(KV.jira.worker(jiraSite(), id), true)
+      const id = postedComment(execution, result), site = (execution.arguments as { cloudId?: unknown } | null)?.cloudId
+      if (id && typeof site === 'string') store.set(KV.jira.worker(site, id), true)
     })]
   }
   /**

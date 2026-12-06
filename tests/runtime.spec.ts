@@ -1756,13 +1756,16 @@ it('records the Jira comment a worker or its subagent posted as the plugin\'s ow
   const answer = (text: string, isError = false) => ({ isError, content: [{ type: 'text', text }], value: { content: [{ type: 'text', text }] } })
   const add = 'mcp__atlassian__addCommentToJiraIssue'
   const emit = (id: string, execution: unknown, result: unknown) => (agents.get(id)! as unknown as { ctx: { emit(...args: unknown[]): void } }).ctx.emit('tools/result', execution, result)
-  runtime.store.saveSettings({ ...runtime.store.settings(), sources: { ...runtime.store.settings().sources, jira: { enabled: true, config: { site: 'Acme.Atlassian.net/' } } } } as never)
-  emit(sessionId, call(add), answer('{"id":"501"}'))
-  emit('child-1', call(add), answer('{"id":"502"}'))
-  emit(sessionId, call(add), answer('{"id":"503"}', true))
-  emit(sessionId, call(add, { commentId: '505' }), answer('{"id":"505"}'))
-  emit(sessionId, call('mcp__atlassian__transitionJiraIssue'), answer('{"id":"504"}'))
-  expect(runtime.store.keys(KV.jira.worker).sort()).toEqual([KV.jira.worker('acme.atlassian.net', '501'), KV.jira.worker('acme.atlassian.net', '502')])
+  const on = (site: string, args: Record<string, unknown> = {}) => call(add, { cloudId: site, issueIdOrKey: 'ABC-1', commentBody: 'hi', ...args })
+  // The marker is keyed by the site the call named, not by the Jira site the settings name when the result arrives.
+  runtime.store.saveSettings({ ...runtime.store.settings(), sources: { ...runtime.store.settings().sources, jira: { enabled: true, config: { site: 'site-b.atlassian.net' } } } } as never)
+  emit(sessionId, on('Site-A.Atlassian.net/'), answer('{"id":"501"}'))
+  emit('child-1', on('site-a.atlassian.net'), answer('{"id":"502"}'))
+  emit(sessionId, on('site-a.atlassian.net'), answer('{"id":"503"}', true))
+  emit(sessionId, on('site-a.atlassian.net', { commentId: '505' }), answer('{"id":"505"}'))
+  emit(sessionId, call('mcp__atlassian__transitionJiraIssue', { cloudId: 'site-a.atlassian.net' }), answer('{"id":"504"}'))
+  emit(sessionId, call(add, {}), answer('{"id":"506"}'))
+  expect(runtime.store.keys(KV.jira.worker).sort()).toEqual([KV.jira.worker('site-a.atlassian.net', '501'), KV.jira.worker('site-a.atlassian.net', '502')])
 })
 
 it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {

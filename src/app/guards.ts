@@ -74,14 +74,6 @@ export function postedComment({ name, arguments: input }: ToolCall, result: Tool
   return typeof structured === 'string' || typeof structured === 'number' ? String(structured) : idIn(textOf(value?.content)) ?? idIn(textOf(result.content))
 }
 
-/** The refusal for a call that edits a comment no worker posted, as a person's comment is not a worker's to change; `undefined` otherwise. */
-export function ownCommentOnly({ name, arguments: input }: ToolCall, owned: (commentId: string) => boolean): string | undefined {
-  if (name !== ADD_COMMENT) return undefined
-  const id = (input as { commentId?: unknown } | null)?.commentId
-  if (id == null || owned(String(id))) return undefined
-  return `addCommentToJiraIssue refused: comment ${String(id)} was not posted by a worker; post a new comment instead of editing one`
-}
-
 const ScheduledTasksSchema = z.object({
   defaultModel: z.object({ provider: z.string().min(1), model: z.string().min(1), reasoningEffort: z.string().min(1).optional() }).strict(),
 }).strict()
