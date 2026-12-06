@@ -6,7 +6,8 @@ const ticket = { channels: [{ source: 'jira', thread: 'jira:ABC-1', address: { k
 const SITE = 'site-a.example.net'
 const comment = (issueIdOrKey: unknown, cloudId: unknown = SITE) => ({ name: 'mcp__atlassian__addCommentToJiraIssue', arguments: { cloudId, issueIdOrKey, commentBody: 'hi' } })
 const move = (issueIdOrKey: unknown, cloudId: unknown = SITE) => ({ name: 'mcp__atlassian__transitionJiraIssue', arguments: { cloudId, issueIdOrKey } })
-const check = (call: { name: string; arguments: unknown }) => foreignIssue(ticket, call, SITE)
+const UUID = '0b6f2c1e-1111-4222-8333-444455556666'
+const check = (call: { name: string; arguments: unknown }, sites: string[] = [SITE]) => foreignIssue(ticket, call, sites)
 
 describe('foreignIssue', () => {
   it('collects the ticket\'s own issues from channels and follows', () => {
@@ -34,13 +35,21 @@ describe('foreignIssue', () => {
     expect(check(move('ABC-99', 'site-b.example.net'))).toMatch(/refused.*site/)
     expect(check({ name: 'mcp__atlassian__addCommentToJiraIssue', arguments: { issueIdOrKey: 'ABC-1' } })).toMatch(/refused.*site/)
     expect(check(comment('ABC-1', 'SITE-A.example.net'))).toBeUndefined()
-    expect(foreignIssue(ticket, comment('ABC-1', ''), '')).toMatch(/refused.*site/)
+    expect(foreignIssue(ticket, comment('ABC-1', ''), [''])).toMatch(/refused.*site/)
+  })
+  it('accepts any site identifier the Source holds, normalized, and no other', () => {
+    expect(check(comment('ABC-1', UUID), [UUID, SITE])).toBeUndefined()
+    expect(check(comment('ABC-1', SITE), [UUID, SITE])).toBeUndefined()
+    expect(check(comment('ABC-1', 'https://Site-A.example.net/'), [SITE])).toBeUndefined()
+    expect(check(comment('ABC-1', SITE), ['HTTPS://site-a.example.net/'])).toBeUndefined()
+    expect(check(comment('ABC-1', UUID.replace('0b6f', '1c7a')), [UUID, SITE])).toMatch(/refused.*site/)
+    expect(check(comment('ABC-1', UUID), [SITE])).toMatch(/refused.*site/)
   })
   it('rejects an issue named by id, a missing issue, a non-ASCII key, and any issue for a ticket not from Jira', () => {
     expect(check(comment('10001'))).toMatch(/by its key/)
     expect(check({ name: 'mcp__atlassian__addCommentToJiraIssue', arguments: { cloudId: SITE } })).toMatch(/by its key/)
     expect(check(comment('ab\u017f-99'))).toMatch(/by its key/)
-    expect(foreignIssue({ channels: [], follows: [] }, comment('ABC-1'), SITE)).toMatch(/did not start on Jira/)
+    expect(foreignIssue({ channels: [], follows: [] }, comment('ABC-1'), [SITE])).toMatch(/did not start on Jira/)
   })
   it('ignores every other tool', () => {
     expect(check({ name: 'mcp__atlassian__getJiraIssue', arguments: { issueIdOrKey: 'XYZ-9' } })).toBeUndefined()
