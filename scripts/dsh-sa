@@ -1,32 +1,59 @@
 #!/usr/bin/env bash
-# Control dsh-superagent: start | stop | restart | status.
-# Also callable as dsh-start, dsh-stop, dsh-restart (symlinks; the name picks the command).
+# Control dsh-superagent: start | stop | restart | status | sync.
+# Also callable as dsh-start, dsh-stop, dsh-restart, dsh-sync (symlinks; the name picks the command).
 # start and restart reapply local DSH patches first; add --no-patch to skip that.
+# sync installs this checkout's scripts/dsh-sa and scripts/dsh-patches/ over the installed copies, then reapplies the patch.
 #
-# Install (copies, so a switch-build to a ref without these files keeps them working):
-#   install -m 755 scripts/dsh-sa ~/.local/bin/dsh-sa
-#   ln -sf dsh-sa ~/.local/bin/dsh-start; ln -sf dsh-sa ~/.local/bin/dsh-stop; ln -sf dsh-sa ~/.local/bin/dsh-restart
-#   mkdir -p ~/.dsh/patches && cp scripts/dsh-patches/subagent-model-visibility.mjs ~/.dsh/patches/
+# Install or update (copies, so a switch-build to a ref without these files keeps them working):
+#   scripts/dsh-sa sync
 set -euo pipefail
 
 CHECKOUT="${DSH_SA_CHECKOUT:-$HOME/src/dsh-superagent}"
 PROFILE="${DSH_SA_PROFILE:-superagent}"
 PATCH="${DSH_SA_PATCH:-$HOME/.dsh/patches/subagent-model-visibility.mjs}"
-usage() { echo "usage: dsh-sa {start|stop|restart|status} [--no-patch]" >&2; exit 64; }
+BIN="${DSH_SA_BIN:-$HOME/.local/bin}"
+usage() { echo "usage: dsh-sa {start|stop|restart|status|sync} [--no-patch]" >&2; exit 64; }
+
+# Copy src over dst when they differ; rename into place so a running copy of this script keeps reading the old file.
+install_file() {
+  local src=$1 dst=$2 mode=$3
+  if [[ -f $dst ]] && cmp -s "$src" "$dst"; then echo "unchanged: $dst"; return; fi
+  mkdir -p "$(dirname "$dst")"
+  install -m "$mode" "$src" "$dst.dsh-sa-tmp"
+  mv -f "$dst.dsh-sa-tmp" "$dst"
+  echo "installed: $dst"
+}
 
 case "$(basename -- "$0")" in
   dsh-start) cmd=start ;;
   dsh-stop) cmd=stop ;;
   dsh-restart) cmd=restart ;;
+  dsh-sync) cmd=sync ;;
   *) [[ $# -gt 0 ]] || usage; cmd="$1"; shift ;;
 esac
 case "$cmd" in
-  start|stop|restart|status) ;;
+  start|stop|restart|status|sync) ;;
   *) usage ;;
 esac
 no_patch=0
 if [[ $# -eq 1 && $1 == --no-patch && ( $cmd == start || $cmd == restart ) ]]; then no_patch=1
 elif [[ $# -gt 0 ]]; then usage
+fi
+
+if [[ $cmd == sync ]]; then
+  src_sa="$CHECKOUT/scripts/dsh-sa"
+  src_patch="$CHECKOUT/scripts/dsh-patches/$(basename -- "$PATCH")"
+  [[ -f $src_sa && -f $src_patch ]] || { echo "$CHECKOUT has no scripts/dsh-sa or $src_patch (checked-out ref without them?)" >&2; exit 1; }
+  bash -n "$src_sa"
+  node --check "$src_patch"
+  echo "==> Installing from $CHECKOUT ($(git -C "$CHECKOUT" rev-parse --short HEAD 2>/dev/null || echo 'no git'))"
+  install_file "$src_patch" "$PATCH" 644
+  install_file "$src_sa" "$BIN/dsh-sa" 755
+  for name in dsh-start dsh-stop dsh-restart dsh-sync; do ln -sfn dsh-sa "$BIN/$name"; done
+  echo "==> Reapplying DSH patch"
+  node "$PATCH" || { echo "Patch failed. If an older version of an edit is present, reinstall DSH (npm i -g @deepseek-ai/dsh), then rerun dsh-sync." >&2; exit 1; }
+  echo "Done. A changed patch takes effect after dsh-restart."
+  exit 0
 fi
 
 if [[ ( $cmd == start || $cmd == restart ) && $no_patch == 0 ]]; then
