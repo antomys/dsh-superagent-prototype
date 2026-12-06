@@ -35,10 +35,11 @@ beforeEach(() => {
   // pnpm logs; its build writes lib/built.txt, or fails half way when the commit holds `build-fails`.
   writeFileSync(join(root, 'bin', 'pnpm'), `#!/bin/sh
 sha=$(git rev-parse --short HEAD); echo "pnpm $* at $sha" >> '${root}/calls.log'
+[ "$1" = install ] && [ -f '${root}/install-fails' ] && exit 1
 [ "$1" = build ] || exit 0
 rm -rf lib; mkdir lib; [ -f build-fails ] && exit 1
 echo "$sha" > lib/built.txt\n`, { mode: 0o755 })
-  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\n')
+  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nrestart-fails\ninstall-fails\n')
   git('init', '-q', '-b', 'main')
 })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
@@ -67,16 +68,22 @@ it('switches to a commit without the switcher and rolls back from the saved laun
   expect([calls(), record('previous')]).toEqual([[], `${c} main`])
 }, 60_000)
 
-it('keeps the rollback on the running build across a build without restart', async () => {
-  const a = commit('a', { 'package.json': '{}', 'scripts/switch-build': SCRIPT, 'src.txt': 'a' })
+it('restarts on the first use even when the checkout is already the ref, and again after a failed restart', async () => {
+  const a = commit('a', { 'package.json': '{}', 'scripts/switch-build': SCRIPT })
   const b = commit('b', { 'src.txt': 'b' })
-  const c = commit('c', { 'src.txt': 'c' })
   git('checkout', '-q', a)
-  switchBuild(a)
-  switchBuild('--no-restart', b)
-  expect([built(), record('running')]).toEqual([short(b), a])
-  launcher(c)
-  expect(record('previous')).toBe(a)
+  writeFileSync(join(root, 'restart-fails'), '')
+  expect(() => switchBuild(a)).toThrow(/restart exited 1/)
+  // Nothing was confirmed running, so a second try restarts instead of reporting nothing to do.
+  writeFileSync(join(root, 'calls.log'), '')
+  expect(() => launcher(a)).toThrow(/restart exited 1/)
+  expect(calls()).toContain('service --profile superagent restart')
+  rmSync(join(root, 'restart-fails'))
+  launcher(a)
+  expect(record('running')).toBe(a)
+  // Restarting what runs keeps the rollback target.
+  launcher(b); launcher('--rollback')
+  expect([record('running'), record('previous')]).toEqual([a, b])
 }, 60_000)
 
 it('puts back the checkout, lib and dependencies after a failed build, and reports a failed restart with the status', async () => {
@@ -89,9 +96,15 @@ it('puts back the checkout, lib and dependencies after a failed build, and repor
   expect([git('rev-parse', 'HEAD'), built(), record('running')]).toEqual([a, short(a), a])
   // Dependencies are installed again for the commit put back.
   expect(calls().at(-1)).toBe(`pnpm install --frozen-lockfile at ${short(a)}`)
+  // When the install for the target and the one for the commit put back both fail, lib/ is still put back and the failure named.
+  writeFileSync(join(root, 'install-fails'), '')
+  expect(() => launcher('main')).toThrow(/could not put back: pnpm install/)
+  expect([git('rev-parse', 'HEAD'), built()]).toEqual([a, short(a)])
+  rmSync(join(root, 'install-fails'))
   git('checkout', '-q', 'main'); git('rm', '-q', 'build-fails')
-  const c = commit('c', { 'restart-fails': '' })
+  const c = commit('c', { 'src.txt': 'c' })
   git('checkout', '-q', a)
+  writeFileSync(join(root, 'restart-fails'), '')
   expect(() => launcher(c)).toThrow(/restart exited 1[\s\S]*Back to the build that ran/)
   expect(calls().at(-1)).toBe('service --profile superagent status')
   expect(record('running')).toBe(a)
@@ -101,7 +114,7 @@ it('refuses a bad profile, uncommitted changes, an unknown ref and a rollback wi
   const a = commit('a', { 'package.json': '{}', 'scripts/switch-build': SCRIPT, 'src.txt': 'a' })
   commit('b', { 'src.txt': 'b' })
   expect(() => switchBuild('--profile', '../../x', a)).toThrow(/profile name/)
-  expect(() => switchBuild('--profile', 'a..b', '--no-restart', a)).toThrow(/profile name/)
+  expect(() => switchBuild('--profile', 'a..b', a)).toThrow(/profile name/)
   expect(() => switchBuild('--rollback')).toThrow(/no previous build/)
   expect(() => switchBuild('nope')).toThrow(/unknown ref/)
   writeFileSync(join(root, 'src.txt'), 'dirty')

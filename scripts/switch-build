@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Switch the dsh-superagent build a profile runs to a git ref, or back to the build that ran before, in one step.
 #
-#   scripts/switch-build [--profile NAME] [--no-restart] [--dry-run] <ref>        check out <ref>, build it, restart
-#   .artifacts/control/switch-build [--profile NAME] [--dry-run] --rollback       the same for the build that ran before
+#   scripts/switch-build [--profile NAME] [--dry-run] <ref>             check out <ref>, build it, restart the service
+#   .artifacts/control/switch-build [--profile NAME] [--dry-run] --rollback   the same for the build that ran before
 #
 # The profile links this checkout, so its lib/ is what the service loads on its next start. The script copies itself to
 # .artifacts/control/switch-build and runs from there, so it outlives a checkout of a commit without it. Per profile it
-# records the build the service runs (set after each restart it does) and the one before; --rollback goes to that one,
-# and a second --rollback forward again. Without a restart (--no-restart) the records stay as they are.
-# A failed build puts the checkout, lib/ and node_modules back. pnpm install runs only when the lockfile differs.
+# records the build the service runs (set after each restart it does; before the first, the checkout) and the one before;
+# --rollback goes to that one, and a second --rollback forward again. A failed build puts the checkout, lib/ and
+# node_modules back. pnpm install runs only when the lockfile differs.
 set -Eeuo pipefail
 ROOT=${SWITCH_BUILD_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 [ -f "$ROOT/package.json" ] || ROOT=$(cd "$(dirname "$0")/../.." && pwd)   # run as .artifacts/control/switch-build
@@ -20,15 +20,14 @@ if [ "${SWITCH_BUILD_COPY:-}" != 1 ]; then
 fi
 LAUNCHER="$CONTROL/switch-build"
 
-PROFILE=superagent RESTART=1 DRY=0 REF='' ROLLBACK=0
+PROFILE=superagent DRY=0 REF='' ROLLBACK=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --profile) PROFILE=${2:?--profile needs a name}; shift ;;
     --profile=*) PROFILE=${1#*=} ;;
-    --no-restart) RESTART=0 ;;
     --dry-run) DRY=1 ;;
     --rollback) ROLLBACK=1 ;;
-    -h|--help) sed -n '2,11p' "$LAUNCHER"; exit 0 ;;
+    -h|--help) sed -n '2,10p' "$LAUNCHER"; exit 0 ;;
     -*) echo "unknown option $1" >&2; exit 2 ;;
     *) REF=$1 ;;
   esac
@@ -37,7 +36,7 @@ done
 # The same profile names scripts/dsh-superagent accepts, so the state path stays under the control directory.
 [[ $PROFILE =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ && $PROFILE != *..* ]] || { echo "--profile must be a DSH profile name" >&2; exit 2; }
 [ "$ROLLBACK" = 1 ] && [ -n "$REF" ] && { echo 'give a ref or --rollback, not both' >&2; exit 2; }
-[ "$ROLLBACK" = 0 ] && [ -z "$REF" ] && { echo 'usage: switch-build [--profile NAME] [--no-restart] [--dry-run] <ref> | --rollback' >&2; exit 2; }
+[ "$ROLLBACK" = 0 ] && [ -z "$REF" ] && { echo 'usage: switch-build [--profile NAME] [--dry-run] <ref> | --rollback' >&2; exit 2; }
 
 STATE="$CONTROL/profiles/$PROFILE"
 mkdir -p "$STATE"
@@ -48,8 +47,9 @@ cd "$ROOT"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "$ROOT has uncommitted changes; commit or stash them first" >&2; exit 1; }
 
 head_sha=$(git rev-parse HEAD) head_branch=$(git symbolic-ref --quiet --short HEAD || true)
-# The build the service runs: as recorded by the last restart here, else the checkout.
-if [ -f "$STATE/running" ]; then read -r run_sha run_branch < "$STATE/running" || true; else run_sha=$head_sha run_branch=$head_branch; fi
+# The build the service runs: as recorded by the last restart here (confirmed), else the checkout (assumed).
+confirmed=0
+if [ -f "$STATE/running" ]; then read -r run_sha run_branch < "$STATE/running" || true; confirmed=1; else run_sha=$head_sha run_branch=$head_branch; fi
 if [ "$ROLLBACK" = 1 ]; then
   [ -f "$STATE/previous" ] || { echo "no previous build recorded in $STATE/previous" >&2; exit 1; }
   read -r to_sha to_branch < "$STATE/previous" || true
@@ -58,22 +58,25 @@ else
   to_branch=$(git show-ref --verify --quiet "refs/heads/$REF" && echo "$REF" || true)
 fi
 git cat-file -e "$to_sha^{commit}" 2>/dev/null || { echo "commit $to_sha is gone" >&2; exit 1; }
-if [ "$RESTART" = 1 ] && [ "$to_sha" = "$run_sha" ] && [ "$to_sha" = "$head_sha" ] && [ "$(cat "$STATE/built" 2>/dev/null)" = "$to_sha" ]; then
+if [ "$confirmed" = 1 ] && [ "$to_sha" = "$run_sha" ] && [ "$to_sha" = "$head_sha" ] && [ "$(cat "$STATE/built" 2>/dev/null)" = "$to_sha" ]; then
   echo "$PROFILE already runs ${to_sha:0:10}; nothing to do"; exit 0
 fi
 echo "switching $PROFILE from ${run_branch:-detached} ${run_sha:0:10} to ${to_branch:-detached} ${to_sha:0:10}"
 run() { printf '+ %s\n' "$*"; [ "$DRY" = 1 ] || "$@"; }
-[ "$DRY" = 1 ] && { echo "+ git checkout ${to_branch:-$to_sha}"; echo "+ pnpm build"; [ "$RESTART" = 1 ] && echo "+ scripts/dsh-superagent --profile $PROFILE restart"; exit 0; }
+[ "$DRY" = 1 ] && { echo "+ git checkout ${to_branch:-$to_sha}"; echo "+ pnpm build"; echo "+ scripts/dsh-superagent --profile $PROFILE restart"; exit 0; }
 
 # Keep what lib/ holds now, to put back if the build fails.
 rm -rf "$STATE/lib.saved"; [ -d lib ] && cp -a lib "$STATE/lib.saved"
 installed=0
 restore() {
+  set +e; trap - ERR
+  local failed=()
   echo "build failed; putting back ${head_branch:-$head_sha} and its lib/" >&2
-  git checkout --quiet --force "${head_branch:-$head_sha}" || git checkout --quiet --force --detach "$head_sha"
-  [ "$installed" = 1 ] && pnpm install --frozen-lockfile >&2
-  rm -rf lib; [ -d "$STATE/lib.saved" ] && cp -a "$STATE/lib.saved" lib
-  echo "the checkout and lib/ are as before; the service was not touched" >&2
+  { git checkout --quiet --force "${head_branch:-$head_sha}" 2>/dev/null || git checkout --quiet --force --detach "$head_sha"; } || failed+=(checkout)
+  { rm -rf lib && { [ ! -d "$STATE/lib.saved" ] || cp -a "$STATE/lib.saved" lib; }; } || failed+=(lib)
+  if [ "$installed" = 1 ]; then pnpm install --frozen-lockfile >&2 || failed+=("pnpm install"); fi
+  if [ ${#failed[@]} = 0 ]; then echo "the checkout, lib/ and dependencies are as before; the service was not touched" >&2
+  else echo "could not put back: ${failed[*]}. The old lib/ is kept in $STATE/lib.saved; the service was not touched" >&2; fi
 }
 trap 'restore; exit 1' ERR
 # Check out the branch while it still points at the commit, else the commit itself.
@@ -84,19 +87,16 @@ run pnpm build
 trap - ERR
 echo "$to_sha" > "$STATE/built"
 
-if [ "$RESTART" = 0 ]; then
-  echo "built ${to_sha:0:10}, not restarted: the service keeps ${run_sha:0:10} until it restarts; switch-build ${to_sha:0:10} restarts it and records it"
-  exit 0
-fi
 code=0; run "$ROOT/scripts/dsh-superagent" --profile "$PROFILE" restart || code=$?
 # 2 and 3: the service runs the new build but a part needs a person.
 if [ "$code" != 0 ] && [ "$code" != 2 ] && [ "$code" != 3 ]; then
   echo "restart exited $code; the service may be stopped. Its status:" >&2
   "$ROOT/scripts/dsh-superagent" --profile "$PROFILE" status >&2 || true
-  echo "lib/ now holds ${to_sha:0:10}. Back to the build that ran: $LAUNCHER --profile $PROFILE ${run_branch:-$run_sha}" >&2
+  echo "lib/ now holds ${to_sha:0:10}. Back to the build that ran: $LAUNCHER --profile $PROFILE $run_sha" >&2
   exit 1
 fi
-echo "$run_sha $run_branch" > "$STATE/previous"
+# A restart of the build that runs keeps the rollback target.
+[ "$to_sha" = "$run_sha" ] || echo "$run_sha $run_branch" > "$STATE/previous"
 echo "$to_sha $to_branch" > "$STATE/running"
-echo "$PROFILE runs ${to_sha:0:10}. Back to ${run_sha:0:10}: $LAUNCHER --profile $PROFILE --rollback"
+echo "$PROFILE runs ${to_sha:0:10}. Back: $LAUNCHER --profile $PROFILE --rollback"
 exit "$code"

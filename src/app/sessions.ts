@@ -26,7 +26,7 @@ import { foreignIssue, scheduleDefaultModel, scheduleModel } from './guards.ts'
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'delete'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
@@ -177,18 +177,23 @@ export class Sessions {
   private readonly ensuring = new Map<string, Promise<Agent>>()
   private async ensureNow(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', model?: RoleModel): Promise<Agent> {
     const ctx = this.ctx
+    const registry = ctx.workspaceRegistry, store = this.host.store
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
-      const registry = ctx.workspaceRegistry
+      // A deleted Session's id may still be archived, and the archive gate would end every step of a new Session under it.
+      // Noted before the create, so an entry added meanwhile by a person stays, and kept until it is cleared.
+      if (registry.archivedSessionIds?.includes(id as SessionId)) store.set(KV.sessions.unarchive(id), true)
       const workspace = await registry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       const created = await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
         agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
       // DSH creates the Session under another id when someone took the named one meanwhile.
-      if (created.sessionId !== id) throw new Error(`DSH created Session ${created.sessionId} instead of ${id}`)
-      // A deleted Session's id may still be archived, and the archive gate would end every step of the new Session.
-      if (registry.archivedSessionIds?.includes(id as SessionId)) await registry.unarchiveSession(id as SessionId)
+      if (created.sessionId !== id) { store.delete(KV.sessions.unarchive(id)); throw new Error(`DSH created Session ${created.sessionId} instead of ${id}`) }
       result = await ctx.sessionController.resolveAgent(id as SessionId)
+    }
+    if (!('error' in result) && store.get(KV.sessions.unarchive(id))) {
+      await registry.unarchiveSession(id as SessionId)
+      store.delete(KV.sessions.unarchive(id))
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()

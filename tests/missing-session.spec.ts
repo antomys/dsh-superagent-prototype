@@ -15,8 +15,15 @@ function archive(...ids: string[]) {
   registry.unarchiveSession = unarchive
   return { archived, unarchive }
 }
-const ticketId = (trigger: string) => h.runtime.store.tickets.list().find(ticket => ticket.origin.triggerId === trigger)?.id
 const ensurer = () => (h.runtime as unknown as { sessions: { ensure(...args: unknown[]): Promise<unknown> } }).sessions
+/** The worker Session id of a ticket whose Session was then deleted. */
+async function deletedWorker(n = '1') {
+  const { sessionId } = await h.acceptedTicket(feishu(n, `@bot fix regression ${n}`))
+  await h.runtime.idle()
+  h.agents.delete(sessionId)
+  h.controller.create.mockClear()
+  return sessionId
+}
 const lastReport = (id: string) => h.runtime.store.tickets.get(id)!.assignments.at(-1)!.report
 
 it('fails a launch and creates nothing when resolving answers anything but session/not-found, as a split DSH install does', async () => {
@@ -29,32 +36,42 @@ it('fails a launch and creates nothing when resolving answers anything but sessi
 })
 
 it('unarchives a deleted worker Session\'s id once its new Session exists under that id', async () => {
-  const trigger = feishu('1', '@bot fix the regression')
-  const { archived, unarchive } = archive()
-  // The id is archived from before; the ticket id is known once the trigger is accepted, before the launch creates it.
-  h.controller.create.mockImplementationOnce(async (request: { sessionId: string }) => { archived.add(request.sessionId); return h.controller.create(request) })
-  const { sessionId } = await h.acceptedTicket(trigger)
-  await h.runtime.idle()
-  expect(unarchive).toHaveBeenCalledWith(sessionId)
-  expect(archived.has(sessionId)).toBe(false)
-  expect(h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId)).toBe(true)
+  const id = await deletedWorker()
+  const { archived, unarchive } = archive(id)
+  await ensurer().ensure(id, h.directory, 't', 'worker')
+  expect(h.agents.has(id)).toBe(true)
+  expect(archived.has(id)).toBe(false)
+  expect(unarchive.mock.invocationCallOrder[0]).toBeGreaterThan(h.controller.create.mock.invocationCallOrder.at(-1)!)
 })
 
-it('keeps the archive when the create fails or DSH creates another id, and fails the launch', async () => {
+it('keeps an archive entry a person adds while the Session is being created', async () => {
+  const id = await deletedWorker()
   const { archived, unarchive } = archive()
-  h.controller.create.mockImplementationOnce(async ({ sessionId }: { sessionId: string }) => { archived.add(sessionId); throw new Error('disk full') })
-  const first = await h.acceptedTicket(feishu('1', '@bot fix the regression'))
-  await h.runtime.idle()
-  expect(lastReport(first.ticket.id)).toMatchObject({ state: 'failed', summary: expect.stringContaining('disk full') })
-  expect(archived.has(first.sessionId)).toBe(true)
-
-  h.controller.create.mockImplementationOnce(async ({ sessionId }: { sessionId: string }) => { archived.add(sessionId); return { sessionId: 'session-minted' } })
-  const second = await h.acceptedTicket(feishu('2', '@bot fix the other one'))
-  await h.runtime.idle()
-  expect(lastReport(second.ticket.id)).toMatchObject({ state: 'failed', summary: expect.stringContaining('session-minted') })
-  expect(archived.has(second.sessionId)).toBe(true)
+  h.controller.create.mockImplementationOnce(async (request: { sessionId: string }) => { archived.add(request.sessionId); return h.controller.create(request) })
+  await ensurer().ensure(id, h.directory, 't', 'worker')
+  expect(archived.has(id)).toBe(true)
   expect(unarchive).not.toHaveBeenCalled()
-  expect(ticketId(first.trigger.id)).toBe(first.ticket.id)
+})
+
+it('clears the stale archive entry on a later ensure when the first unarchive failed', async () => {
+  const id = await deletedWorker()
+  const { archived, unarchive } = archive(id)
+  unarchive.mockRejectedValueOnce(new Error('registry busy'))
+  await expect(ensurer().ensure(id, h.directory, 't', 'worker')).rejects.toThrow('registry busy')
+  expect(archived.has(id)).toBe(true)
+  // The Session exists now; the next launch or delivery clears the entry before using it.
+  await ensurer().ensure(id, h.directory, 't', 'worker')
+  expect(archived.has(id)).toBe(false)
+  expect(h.controller.create).toHaveBeenCalledTimes(1)
+})
+
+it('keeps the archive when the create fails or DSH creates another id', async () => {
+  const { archived, unarchive } = archive('worker-a', 'worker-b')
+  h.controller.create.mockRejectedValueOnce(new Error('disk full'))
+  await expect(ensurer().ensure('worker-a', h.directory, 't', 'worker')).rejects.toThrow('disk full')
+  h.controller.create.mockResolvedValueOnce({ sessionId: 'session-minted' })
+  await expect(ensurer().ensure('worker-b', h.directory, 't', 'worker')).rejects.toThrow('session-minted')
+  expect([archived.has('worker-a'), archived.has('worker-b'), unarchive.mock.calls]).toEqual([true, true, []])
 })
 
 it('leaves an archived worker Session that still exists archived', async () => {
