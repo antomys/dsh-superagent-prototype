@@ -272,3 +272,19 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 | The log says the plugin is incompatible with the running dsh | Install a DeepSeek Harness version within the `engines.dsh` range |
 | The panel shows "Failed to load plugins" after a DeepSeek Harness upgrade | Restart the running instance |
 | Nothing happens after a mention | Check that the author is on the Source's allowed list, the Source is on, and processing is not paused. On GitHub, a mention added by editing an Issue's body is not received; mention the agent in a comment |
+
+## Local configuration files
+
+Three optional JSON files under `~/.config/dsh-superagent/` (mode 600; each path has an environment override). None is a Setting.
+
+| File | Environment override | Holds |
+| --- | --- | --- |
+| `webhook.json` | `DSH_SUPERAGENT_WEBHOOK` | `enabled` (default `false`), `host` (`127.0.0.1`), `port` (`3083`), `secretFile` (path of the secret, mode 600, at least 16 characters), `header` (`x-webhook-secret`) |
+| `scheduled-tasks.json` | `DSH_SUPERAGENT_SCHEDULED_TASKS` | `defaultModel`: `{"provider", "model", "reasoningEffort"?}` |
+| `atlassian-export.json` | `DSH_SUPERAGENT_ATLASSIAN_EXPORT` | the Atlassian export (see 007) |
+
+**Webhook.** While enabled, `POST http://<host>:<port>/webhook/jira` with the secret in `x-webhook-secret` (or `Authorization: Bearer <secret>`) makes the Jira Source poll now instead of at the next interval; the request body is ignored. A request without the right secret gets 401, whatever its method or path. The Jira Source reads the file at the start of each poll, so a change takes effect within one polling interval; the Jira health detail ends with `webhook listening on …` or `webhook off` and the reason. Keep it disabled until a tunnel to the port exists, and never expose the panel's port.
+
+**Scheduled-task model.** When `defaultModel` is set and DSH's `schedule_create` accepts a `model`, the main Session's `schedule_create` is refused until it names one (the refusal states the default), unless the schedule is delivered to the Session itself. The person may ask for another model.
+
+**Worker comments.** A worker may comment on or transition the Jira issue its ticket started from or follows, and no other: `addCommentToJiraIssue` and `transitionJiraIssue` on another issue, or on an issue named by id, are refused.

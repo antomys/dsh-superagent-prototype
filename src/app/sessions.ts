@@ -20,6 +20,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+import { foreignIssue, scheduleDefaultModel, scheduleModel } from './guards.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -63,11 +64,11 @@ const READ_ATLASSIAN_TOOLS = ['getJiraIssue', 'searchJiraIssuesUsingJql', 'getJi
   .map(tool => `mcp__atlassian__${tool}`)
 /**
  * The writing tools of dsh-atlassian-plugin, which act as the person signed in to it: a worker publishes a Confluence page its
- * issue asks for, creates a Jira issue the operator asks for, and moves its own finished issue to Done (operator choice; the
- * Jira skill bounds where and when). Only workers get them, never the main Session. None comments on or edits an issue: the
- * Jira Source alone comments on one.
+ * issue asks for, creates a Jira issue the operator asks for, and comments on or moves its own issue (operator choice; the
+ * Jira skill bounds where and when). Only workers get them, never the main Session. A guard refuses a comment or a move on an
+ * issue other than the ticket's own (see `foreignIssue`); none edits an issue.
  */
-const WRITE_ATLASSIAN_TOOLS = ['createConfluencePage', 'updateConfluencePage', 'createJiraIssue', 'transitionJiraIssue']
+const WRITE_ATLASSIAN_TOOLS = ['createConfluencePage', 'updateConfluencePage', 'createJiraIssue', 'transitionJiraIssue', 'addCommentToJiraIssue']
   .map(tool => `mcp__atlassian__${tool}`)
 /**
  * The read-only tools of dsh-gitlab-plugin, when it is installed, so a worker or the main Session reads a merge request's head,
@@ -295,11 +296,18 @@ export class Sessions {
       // Only tools the profile has can be named; its own tools, such as a local subagent tool, are not masked anyway.
       const parent = scopeParentOf(agent)
       binding.disposers.push(agent.ctx.tools.restrict({ allow: MAIN_TOOLS.filter(name => agent.ctx.tools.get(name, parent)) }),
-        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
+        agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))
+          ?? scheduleModel(execution, scheduleDefaultModel(), this.scheduleAcceptsModel(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.disposers.push(...this.workOnly(agent, ticket!.id))
     }
+  }
+  /** Whether the main Session's `schedule_create` has a `model` parameter, which a DSH with schedule models adds. */
+  private scheduleAcceptsModel(agent: Agent): boolean {
+    const tool = agent.ctx.tools.get('schedule_create', scopeParentOf(agent)) as { parameters?: Record<string, unknown> & { properties?: Record<string, unknown> } } | undefined
+    // The parameters are a JSON Schema, or the bare property map the tool was defined with.
+    return !!(tool?.parameters?.properties?.model ?? tool?.parameters?.model)
   }
   /**
    * Whether a Session runs the router preset: as DSH's preset registry last selected it, read through the session projection
@@ -324,9 +332,10 @@ export class Sessions {
     const store = this.host.store
     const parent = scopeParentOf(agent)
     const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(() => {
+    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
-      return !current || !liveTicket(current) ? 'Ticket ended; new work needs a new authorized ticket' : undefined
+      if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
+      return foreignIssue(current, execution)
     })]
   }
   /**

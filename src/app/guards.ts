@@ -1,0 +1,63 @@
+/** Tool-call guards: a worker acts only on its own Jira issue, and the main Session's schedules name a model. */
+import { z } from 'zod'
+import type { Ticket } from '../core/index.ts'
+import { configPath, readJson } from '../infra/local-config.ts'
+
+export interface ToolCall { name: string; arguments: unknown }
+const ATLASSIAN = 'mcp__atlassian__'
+/** The Atlassian tools that change an issue, which a worker may use on its own issue only. */
+export const ISSUE_TOOLS: readonly string[] = ['addCommentToJiraIssue', 'transitionJiraIssue'].map(tool => ATLASSIAN + tool)
+const ISSUE_KEY = /^[A-Z][A-Z0-9_]*-\d+$/
+
+/** The keys of the Jira issues `ticket` belongs to: the issues it was accepted from, which its replies go to, and the ones it follows. */
+export function ticketIssues(ticket: Pick<Ticket, 'channels' | 'follows'>): Set<string> {
+  const keys = new Set<string>()
+  for (const channel of ticket.channels) if (channel.source === 'jira' && channel.address.key) keys.add(channel.address.key.toUpperCase())
+  for (const follow of ticket.follows ?? []) if (follow.thread.startsWith('jira:')) keys.add(follow.thread.slice('jira:'.length).toUpperCase())
+  return keys
+}
+
+/**
+ * The refusal for a call that comments on or transitions an issue the ticket does not belong to, `undefined` for any other call.
+ * The issue must be named by its key: an id cannot be compared with the ticket's issues, so it is refused too.
+ */
+export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { name, arguments: input }: ToolCall): string | undefined {
+  if (!ISSUE_TOOLS.includes(name)) return undefined
+  const target = (input as { issueIdOrKey?: unknown } | null | undefined)?.issueIdOrKey
+  const own = [...ticketIssues(ticket)]
+  const where = own.length ? `this ticket's issue (${own.join(', ')})` : 'no issue, as this ticket did not start on Jira'
+  if (typeof target !== 'string' || !ISSUE_KEY.test(target.trim().toUpperCase())) {
+    return `${name.slice(ATLASSIAN.length)} refused: name the issue by its key, such as ABC-123; a worker may act on ${where} only`
+  }
+  if (!ticketIssues(ticket).has(target.trim().toUpperCase())) {
+    return `${name.slice(ATLASSIAN.length)} refused: ${target} is not this ticket's issue; a worker may act on ${where} only`
+  }
+  return undefined
+}
+
+const ScheduledTasksSchema = z.object({
+  defaultModel: z.object({ provider: z.string().min(1), model: z.string().min(1), reasoningEffort: z.string().min(1).optional() }).strict(),
+}).strict()
+export type ScheduleModel = z.infer<typeof ScheduledTasksSchema>['defaultModel']
+const SCHEDULED_TASKS_ENV = 'DSH_SUPERAGENT_SCHEDULED_TASKS'
+
+/** The default model for scheduled tasks from `scheduled-tasks.json`; `undefined` when there is no file or it is not valid. */
+export function scheduleDefaultModel(path = configPath('scheduled-tasks.json', SCHEDULED_TASKS_ENV)): ScheduleModel | undefined {
+  try {
+    const raw = readJson(path)
+    return raw === undefined ? undefined : ScheduledTasksSchema.parse(raw).defaultModel
+  } catch { return undefined }
+}
+
+/**
+ * The refusal for a `schedule_create` that names no model for the Sessions its deliveries open, which tells the Session which
+ * to pass. `undefined` for any other call, for a schedule delivered to the Session itself, which has no model to choose, when
+ * there is no default model, and when the `schedule_create` tool has no `model` parameter (a DSH without schedule models).
+ */
+export function scheduleModel({ name, arguments: input }: ToolCall, defaults: ScheduleModel | undefined, accepts: boolean): string | undefined {
+  if (name !== 'schedule_create' || !defaults || !accepts) return undefined
+  const args = (input ?? {}) as { model?: unknown; target?: unknown }
+  if (args.model !== undefined || args.target === 'this_session') return undefined
+  return 'schedule_create refused: name the model the scheduled task starts on, so it does not run on an expensive default. Pass model '
+    + JSON.stringify(defaults) + ' unless the person asked for another model (list_subagent_models lists them).'
+}

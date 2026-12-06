@@ -330,6 +330,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
+| `src/app/guards.ts` | Tool-call guards: a worker comments on or moves only its own Jira issue, and the main Session names a model for each scheduled task (default from `scheduled-tasks.json`) |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
@@ -355,6 +356,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
+| `src/infra/local-config.ts` | Reads the local JSON files under `~/.config/dsh-superagent/` |
 | `src/infra/paths.ts` | The package's root, where packaged files are |
 | `src/infra/text.ts` | Word counts and the chat message limit, `fill` and `sameName` |
 | `src/infra/health.ts` | The `HealthBoard`, every part's health entry, each claimed by its one writer |
@@ -372,6 +374,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/gitlab.ts` | The GitLab kind and plugin entry, exported as `./gitlab-watch`: the host, projects and glab that make GitLab the forge instead of GitHub, and the loop that polls merge requests |
 | `src/sources/gitlab-mr.ts` | Merge request tracking: binds the agent's merge requests to Tickets by branch, passes their new notes on as Triggers (a worker's own reply as context only), and reports merges and closes |
 | `src/sources/atlassian-export.ts` | Atlassian export: every 15 minutes, with no LLM, writes the Jira queries and Confluence page trees named in a local JSON config (`~/.config/dsh-superagent/atlassian-export.json`, or the `DSH_SUPERAGENT_ATLASSIAN_EXPORT` env var) to Markdown under its folder, then runs the config's optional reindex command in the background |
+| `src/sources/webhook.ts` | The optional webhook: a local HTTP listener, off until `webhook.json` enables it, whose authenticated POST makes the Jira Source poll at once (`Wake`); it binds 127.0.0.1 and reads nothing from the request body |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
@@ -442,6 +445,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
 | `tests/gitlab-mr.spec.ts` | GitLab merge request tracking: binding by branch, notes from first sight on, a worker's own reply, an ended or stopped Ticket, and a merge |
 | `tests/atlassian-export.spec.ts` | Atlassian export: the 15-minute gate, first versus incremental queries, file format and front matter, redaction, a missing or invalid config file, and a failed run |
+| `tests/webhook.spec.ts` | The webhook: 401 without the secret, 202 with it as a header or Bearer token, other methods and paths, the config file's checks, the listener's life cycle, and the poll wake |
+| `tests/guards.spec.ts` | The worker's own-issue guard and the main Session's schedule model guard |
 | `tests/jira.spec.ts` | The Jira Source: the first poll's baseline, a Trigger each time an issue comes to match the JQL, and the Trigger's actor, address and link |
 | `tests/service-script.spec.ts` | `scripts/dsh-superagent` against fake `ps`, `tmux` and `dsh` |
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |

@@ -9,8 +9,8 @@ import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
 import { family, record } from '../kv.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { ContextMessage, ContextPart, Localized, SourceKind } from './kind.ts'
-import { pause } from './poll.ts'
 import { runAtlassianExport } from './atlassian-export.ts'
+import { Wake, webhookManager } from './webhook.ts'
 
 export const SOURCE = 'jira'
 const TOOL_PREFIX = 'mcp__atlassian__'
@@ -293,18 +293,19 @@ export async function pollComments(ctx: SourceContext, call: AtlassianCall, conf
   return passed
 }
 
-async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSignal): Promise<void> {
+async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSignal, wake = new Wake(), webhook?: { sync(): Promise<string> }): Promise<void> {
   let failures = 0
   await ctx.ready
   if (!ctx.configured()) { ctx.report('jira', health('paused', 'setupPending')); return }
   while (!signal.aborted) {
     const config = ctx.config<JiraConfig>(SOURCE)
+    const hook = await webhook?.sync()
     try {
       if (config) {
         const detail = await pollJira(ctx, call, config, signal)
         const comments = await pollComments(ctx, call, config, signal)
         await runAtlassianExport(ctx, call, config)
-        ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments', at: new Date().toISOString() })
+        ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments' + (hook ? '; ' + hook : ''), at: new Date().toISOString() })
       }
       else ctx.report('jira', health('paused', 'sourceOff'))
       failures = 0
@@ -312,7 +313,7 @@ async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSigna
       failures += 1
       if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 1)) ctx.report('jira', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
     }
-    await pause((ctx.config<JiraConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
+    await wake.wait((ctx.config<JiraConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
   }
 }
 
@@ -326,8 +327,9 @@ export function apply(ctx: Context): void {
   ctx.effect(() => {
     source = sourceContext(ctx.orchestrator, kind)
     const controller = new AbortController()
-    const running = watch(source, call, controller.signal)
+    const wake = new Wake(), webhook = webhookManager(() => { wake.trigger() })
+    const running = watch(source, call, controller.signal, wake, webhook)
       .catch((error: unknown) => { source?.report('jira', { state: 'error', detail: String(error) }) })
-    return async () => { controller.abort(); await running }
+    return async () => { controller.abort(); await running; await webhook.close() }
   })
 }
