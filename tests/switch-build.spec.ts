@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 
 let root: string
-const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, GIT_CONFIG_GLOBAL: '/dev/null' })
+// Without the switcher's own variables: inherited from a service it restarted, they would point it at the real checkout.
+const env = () => ({ ...process.env, SWITCH_BUILD_ROOT: undefined, SWITCH_BUILD_COPY: undefined, PATH: `${join(root, 'bin')}:${process.env.PATH}`, GIT_CONFIG_GLOBAL: '/dev/null' })
 const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', env: env() }).trim()
 /** Runs the switcher from `path` (the checkout's copy by default) and answers its output; throws with it on a failure. */
 const run = (path: string, ...args: string[]) => {
@@ -33,7 +34,7 @@ beforeEach(() => {
   if (existsSync('/bin/bash')) symlinkSync('/bin/bash', join(root, 'bin', 'bash'))
   // The service script logs; it fails when the commit holds `restart-fails`.
   writeFileSync(join(root, 'scripts', 'dsh-superagent'),
-    `#!/bin/sh\necho "service $*" >> '${root}/calls.log'\n[ "$3" = restart ] && [ -f '${root}/restart-fails' ] && exit 1\nexit 0\n`, { mode: 0o755 })
+    `#!/bin/sh\necho "service $*" >> '${root}/calls.log'\nprintf '%s' "\${SWITCH_BUILD_ROOT-}\${SWITCH_BUILD_COPY-}" > '${root}/service-env'\n[ "$3" = restart ] && [ -f '${root}/restart-fails' ] && exit 1\nexit 0\n`, { mode: 0o755 })
   // pnpm logs; its build writes lib/built.txt, or fails half way when the commit holds `build-fails`.
   writeFileSync(join(root, 'bin', 'pnpm'), `#!/bin/sh
 sha=$(git rev-parse --short HEAD); echo "pnpm $* at $sha" >> '${root}/calls.log'
@@ -48,7 +49,7 @@ echo "$sha" > lib/built.txt\n`, { mode: 0o755 })
   writeFileSync(join(root, 'bin', 'touch'), `#!/bin/sh\n[ -f '${root}/touch-fails' ] && exit 1\nexec /usr/bin/touch "$@"\n`, { mode: 0o755 })
   // cp fails copying the saved build back while `cp-fails` exists.
   writeFileSync(join(root, 'bin', 'cp'), `#!/bin/sh\ncase "$*" in *"lib.saved lib") [ -f '${root}/cp-fails' ] && exit 1;; esac\nexec /bin/cp "$@"\n`, { mode: 0o755 })
-  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nnode_modules\nrestart-fails\ninstall-fails\ncp-fails\ntouch-fails\nmv-fails\n')
+  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nservice-env\nbin\nlib\nnode_modules\nrestart-fails\ninstall-fails\ncp-fails\ntouch-fails\nmv-fails\n')
   git('init', '-q', '-b', 'main')
 })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
@@ -75,6 +76,9 @@ it('switches to a commit without the switcher and rolls back from the saved laun
   writeFileSync(join(root, 'calls.log'), '')
   launcher(a)
   expect([calls().at(-1), record('previous')]).toEqual(['service --profile superagent restart', `${c} main`])
+  // Its own variables, even when the caller has them, do not reach the service it restarts.
+  execFileSync(join(root, '.artifacts', 'control', 'switch-build'), [a], { cwd: root, stdio: 'pipe', env: { ...env(), SWITCH_BUILD_ROOT: root, SWITCH_BUILD_COPY: '1' } })
+  expect(readFileSync(join(root, 'service-env'), 'utf8')).toBe('')
 }, 60_000)
 
 it('records the build --from names on first use, so a checkout already moved to the switcher still rolls back to it', async () => {

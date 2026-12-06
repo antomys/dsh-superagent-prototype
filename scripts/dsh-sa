@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Control dsh-superagent: start | stop | restart | status | sync.
 # Also callable as dsh-start, dsh-stop, dsh-restart, dsh-sync (symlinks; the name picks the command).
-# start and restart reapply local DSH patches first; add --no-patch to skip that.
+# start and restart reapply local DSH patches first (add --no-patch to skip that), then build and run the current head of the
+# branch the service runs (DSH_SA_BRANCH, else the branch switch-build recorded, else the checked-out branch) through
+# switch-build, so they always run the actual code, never a stale or rolled-back lib/.
 # sync installs this checkout's scripts/dsh-sa and scripts/dsh-patches/ over the installed copies, then reapplies the patch.
 #
 # Install or update (copies, so a switch-build to a ref without these files keeps them working):
@@ -11,6 +13,7 @@ set -euo pipefail
 CHECKOUT="${DSH_SA_CHECKOUT:-$HOME/src/dsh-superagent}"
 PROFILE="${DSH_SA_PROFILE:-superagent}"
 PATCH="${DSH_SA_PATCH:-$HOME/.dsh/patches/subagent-model-visibility.mjs}"
+BRANCH="${DSH_SA_BRANCH:-}"
 BIN="${DSH_SA_BIN:-$HOME/.local/bin}"
 usage() { echo "usage: dsh-sa {start|stop|restart|status|sync} [--no-patch]" >&2; exit 64; }
 
@@ -63,9 +66,21 @@ if [[ ( $cmd == start || $cmd == restart ) && $no_patch == 0 ]]; then
 fi
 
 cd "$CHECKOUT"
-echo "==> dsh-superagent $cmd"
 code=0
-scripts/dsh-superagent --profile "$PROFILE" "$cmd" || code=$?
+launcher="$CHECKOUT/.artifacts/control/switch-build"
+if [[ $cmd == start || $cmd == restart ]]; then
+  if [[ -z $BRANCH ]]; then
+    read -r _ BRANCH < ".artifacts/control/profiles/$PROFILE/running" 2>/dev/null || true
+    [[ -n $BRANCH ]] || BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
+  fi
+fi
+if [[ ( $cmd == start || $cmd == restart ) && -n $BRANCH && -x $launcher ]]; then
+  echo "==> Building and running the head of $BRANCH ($(git rev-parse --short "refs/heads/$BRANCH" 2>/dev/null || echo '?'))"
+  "$launcher" --profile "$PROFILE" "$BRANCH" || code=$?
+else
+  echo "==> dsh-superagent $cmd"
+  scripts/dsh-superagent --profile "$PROFILE" "$cmd" || code=$?
+fi
 
 if [[ $cmd == stop ]]; then
   if [[ $code == 0 ]]; then echo "Stopped."; else echo "Stop exited $code"; fi

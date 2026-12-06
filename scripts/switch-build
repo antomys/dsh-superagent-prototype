@@ -21,6 +21,9 @@ if [ "${SWITCH_BUILD_COPY:-}" != 1 ]; then
   SWITCH_BUILD_COPY=1 SWITCH_BUILD_ROOT=$ROOT exec bash "$CONTROL/switch-build" "$@"
 fi
 LAUNCHER="$CONTROL/switch-build"
+# Read once and dropped: exported, they would reach the service it restarts and every session and test run under it, and
+# a switch-build test started there would then act on this checkout instead of its own temporary one.
+unset SWITCH_BUILD_COPY SWITCH_BUILD_ROOT
 
 PROFILE=superagent DRY=0 REF='' ROLLBACK=0 FROM=''
 while [ $# -gt 0 ]; do
@@ -76,6 +79,11 @@ else
 fi
 git cat-file -e "$to_sha^{commit}" 2>/dev/null || { echo "commit $to_sha is gone" >&2; exit 1; }
 echo "switching $PROFILE from ${run_branch:-detached} ${run_sha:0:10} to ${to_branch:-detached} ${to_sha:0:10}"
+# A rollback typed or pasted at a terminal asks first, so a stray paste cannot take the service back to an old build.
+if [ "$ROLLBACK" = 1 ] && [ "$DRY" = 0 ] && [ -t 0 ] && [ -z "${SWITCH_BUILD_YES:-}" ]; then
+  read -r -p "Roll $PROFILE back to the older build ${to_sha:0:10}? Type yes: " answer || answer=''
+  [ "$answer" = yes ] || { echo "rollback cancelled; nothing was changed" >&2; exit 1; }
+fi
 run() { printf '+ %s\n' "$*"; [ "$DRY" = 1 ] || "$@"; }
 [ "$DRY" = 1 ] && { echo "+ git checkout ${to_branch:-$to_sha}"; echo "+ pnpm install --frozen-lockfile"; echo "+ pnpm build"; echo "+ scripts/dsh-superagent --profile $PROFILE restart"; exit 0; }
 
@@ -129,5 +137,6 @@ fi
 # A restart of the build that runs keeps the rollback target.
 { [ "$to_sha" = "$run_sha" ] || put "$STATE/previous" "$run_sha $run_branch"; } && put "$STATE/running" "$to_sha $to_branch" \
   || { echo "$PROFILE runs ${to_sha:0:10}, but its records could not be written (disk full?): $STATE/running and previous may still name ${run_sha:0:10}" >&2; exit 1; }
-echo "$PROFILE runs ${to_sha:0:10}. Back: $LAUNCHER --profile $PROFILE --rollback"
+if [ "$to_sha" = "$run_sha" ]; then echo "$PROFILE runs ${to_sha:0:10} again (rebuilt and restarted)"
+else echo "$PROFILE runs ${to_sha:0:10}; the build before it (${run_sha:0:10}) is kept as the rollback target."; fi
 exit "$code"
