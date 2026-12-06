@@ -169,23 +169,31 @@ async function wakeOnApprovals(ctx: SourceContext, gitlab: GitlabAccount, projec
   const pending = [...ctx.state.get(PENDING(thread)) ?? []]
   const before = ctx.state.get(OCCURRENCE(thread)) ?? {}
   const occurrence: Record<string, { n: number; here: boolean }> = {}
+  let state: string | null | undefined
   try {
     const approvals = await json(ctx, ApprovalsSchema, `projects/${encode(project)}/merge_requests/${mr.iid}/approvals`, signal)
+    state = approvals.state
     for (const { user, approved_at } of approvals.approved_by) {
       if (!approved_at) occurrence[user.id] = { n: before[user.id]?.n ?? 0, here: true }
       const item = { user: user.id, username: user.username, approval: approved_at ?? `#${occurrence[user.id]!.n}` }
       if (user.username.toLowerCase() !== gitlab.login.toLowerCase() && !ctx.triggers.get(triggerId(item)) && !pending.some(other => triggerId(other) === triggerId(item))) pending.push(item)
     }
-    const state = pending.length ? approvals.state ?? (await json(ctx, MergeRequestDetailSchema, `projects/${encode(project)}/merge_requests/${mr.iid}`, signal)).state : 'opened'
-    if (state !== 'opened') return forget(ctx, thread)
   } catch (error) {
     if (!signal?.aborted) setUnread(ctx, thread, String(error).split('\n')[0]!.slice(0, 200))
     return
   }
+  // shortcut: one small entry stays per approver GitLab gave no time for, until the merge request's records go; only GitLab versions that send no time need it.
   for (const [id, was] of Object.entries(before)) if (!occurrence[id]) occurrence[id] = was.here ? { n: was.n + 1, here: false } : was
-  setUnread(ctx, thread, undefined)
+  // What was seen is kept before the merge request is confirmed open, so a reset of the approvals meanwhile cannot lose it.
   ctx.state.set(OCCURRENCE(thread), Object.keys(occurrence).length ? occurrence : undefined)
   ctx.state.set(PENDING(thread), pending.length ? pending : undefined)
+  try { if (pending.length && !state) state = (await json(ctx, MergeRequestDetailSchema, `projects/${encode(project)}/merge_requests/${mr.iid}`, signal)).state }
+  catch (error) {
+    if (!signal?.aborted) setUnread(ctx, thread, String(error).split('\n')[0]!.slice(0, 200))
+    return
+  }
+  if (state && state !== 'opened') return forget(ctx, thread)
+  setUnread(ctx, thread, undefined)
   while (pending.length) {
     // Checked right before each hand-over: a ticket may have been stopped while the read or the previous one was awaited.
     if (!wakeable(ctx, thread)) return forget(ctx, thread)

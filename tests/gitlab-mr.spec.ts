@@ -359,6 +359,41 @@ describe('GitLab merge request tracking', () => {
       await pollMergeRequests(closed.ctx, gitlab, undefined)
       expect([detailMerged, approvalsMerged, closed].map(h => h.received)).toEqual([[], [], []])
     })
+    it('keeps an approval it saw while it could not confirm the merge request is open, and hands it over once it can, even after the approvals were reset', async () => {
+      const h = setup()
+      const read = h.ctx.commands.withSignal
+      let fail = true
+      h.ctx.commands.withSignal = () => ({ glab: async (args: string[]) => {
+        if (fail && args.at(-1)!.endsWith('merge_requests/5')) throw new Error('502 Bad Gateway')
+        return read().glab(args)
+      } }) as never
+      h.approve(5, { ...alice, approved_at: '2026-01-02T00:00:00.000Z' })
+      await pollMergeRequests(h.ctx, gitlab, undefined)
+      expect(h.received).toEqual([])
+      expect(approvalProblems(h.ctx)).toHaveLength(1)
+      // A push resets the approvals, and the detail can be read again.
+      h.approve(5)
+      fail = false
+      await pollMergeRequests(h.ctx, gitlab, past)
+      await pollMergeRequests(h.ctx, gitlab, past)
+      expect(h.received.map(t => t.actor.id)).toEqual(['alice'])
+      expect(approvalProblems(h.ctx)).toEqual([])
+    })
+    it('discards an approval it kept when the merge request is then read as closed', async () => {
+      const h = setup()
+      const read = h.ctx.commands.withSignal
+      let state = 'fail'
+      h.ctx.commands.withSignal = () => ({ glab: async (args: string[]) => {
+        if (args.at(-1)!.endsWith('merge_requests/5')) { if (state === 'fail') throw new Error('502'); return JSON.stringify({ iid: 5, state, web_url: 'x' }) }
+        return read().glab(args)
+      } }) as never
+      h.approve(5, { ...alice, approved_at: '2026-01-02T00:00:00.000Z' })
+      await pollMergeRequests(h.ctx, gitlab, undefined)
+      state = 'merged'
+      await pollMergeRequests(h.ctx, gitlab, past)
+      expect(h.received).toEqual([])
+      expect([...h.state.keys()].some(item => item.startsWith('gitlab-mr-approved:'))).toBe(false)
+    })
     it('finds an approval the poll did not see because the merge request was not updated, at the next sweep', async () => {
       const h = setup()
       await pollMergeRequests(h.ctx, gitlab, undefined)
