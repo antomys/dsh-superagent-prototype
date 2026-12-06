@@ -62,27 +62,32 @@ it('switches to a commit without the switcher and rolls back from the saved laun
   expect([git('symbolic-ref', '--short', 'HEAD'), built()]).toEqual(['main', short(c)])
   launcher('--rollback')
   expect(built()).toBe(short(a))
-  // Switching to what runs keeps the rollback target.
+  // Switching to what runs restarts it and keeps the rollback target.
   writeFileSync(join(root, 'calls.log'), '')
-  expect(launcher(a)).toContain('nothing to do')
-  expect([calls(), record('previous')]).toEqual([[], `${c} main`])
+  launcher(a)
+  expect([calls().at(-1), record('previous')]).toEqual(['service --profile superagent restart', `${c} main`])
 }, 60_000)
 
-it('restarts on the first use even when the checkout is already the ref, and again after a failed restart', async () => {
+it('rolls back to the build before a failed first switch and its retry, and always restarts after a failed restart', async () => {
   const a = commit('a', { 'package.json': '{}', 'scripts/switch-build': SCRIPT })
   const b = commit('b', { 'src.txt': 'b' })
   git('checkout', '-q', a)
+  // First use: a runs (assumed), the switch to b builds but its restart fails; the retry succeeds.
   writeFileSync(join(root, 'restart-fails'), '')
-  expect(() => switchBuild(a)).toThrow(/restart exited 1/)
-  // Nothing was confirmed running, so a second try restarts instead of reporting nothing to do.
-  writeFileSync(join(root, 'calls.log'), '')
-  expect(() => launcher(a)).toThrow(/restart exited 1/)
-  expect(calls()).toContain('service --profile superagent restart')
-  rmSync(join(root, 'restart-fails'))
-  launcher(a)
+  expect(() => switchBuild(b)).toThrow(/restart exited 1[\s\S]*Back to the build that ran: .+ --profile superagent [0-9a-f]{40}/)
   expect(record('running')).toBe(a)
-  // Restarting what runs keeps the rollback target.
-  launcher(b); launcher('--rollback')
+  rmSync(join(root, 'restart-fails'))
+  launcher(b)
+  expect([record('running'), record('previous')]).toEqual([b, a])
+  launcher('--rollback')
+  expect(built()).toBe(short(a))
+  // a runs; a switch to b fails at the restart, so recovering a restarts it instead of reporting success.
+  writeFileSync(join(root, 'restart-fails'), '')
+  expect(() => launcher(b)).toThrow(/restart exited 1/)
+  rmSync(join(root, 'restart-fails'))
+  writeFileSync(join(root, 'calls.log'), '')
+  launcher(a)
+  expect(calls()).toContain('service --profile superagent restart')
   expect([record('running'), record('previous')]).toEqual([a, b])
 }, 60_000)
 

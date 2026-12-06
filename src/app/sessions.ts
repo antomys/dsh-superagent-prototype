@@ -175,6 +175,8 @@ export class Sessions {
     try { return await run } finally { if (this.ensuring.get(id) === run) this.ensuring.delete(id) }
   }
   private readonly ensuring = new Map<string, Promise<Agent>>()
+  /** Whether Session `id` was created under a stale archived id whose entry `ensure` still has to clear. */
+  recovering(id: string): boolean { return !!this.host.store.get(KV.sessions.unarchive(id)) }
   private async ensureNow(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', model?: RoleModel): Promise<Agent> {
     const ctx = this.ctx
     const registry = ctx.workspaceRegistry, store = this.host.store

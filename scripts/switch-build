@@ -6,9 +6,10 @@
 #
 # The profile links this checkout, so its lib/ is what the service loads on its next start. The script copies itself to
 # .artifacts/control/switch-build and runs from there, so it outlives a checkout of a commit without it. Per profile it
-# records the build the service runs (set after each restart it does; before the first, the checkout) and the one before;
-# --rollback goes to that one, and a second --rollback forward again. A failed build puts the checkout, lib/ and
-# node_modules back. pnpm install runs only when the lockfile differs.
+# records the build the service runs (set after each restart it does; before the first, the checkout) and the one before,
+# which --rollback goes to; a second --rollback goes forward again. It always builds and restarts, also the build that
+# runs, so it never reports success for a stopped service. A failed build puts the checkout, lib/ and node_modules back.
+# pnpm install runs only when the lockfile differs.
 set -Eeuo pipefail
 ROOT=${SWITCH_BUILD_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
 [ -f "$ROOT/package.json" ] || ROOT=$(cd "$(dirname "$0")/../.." && pwd)   # run as .artifacts/control/switch-build
@@ -47,9 +48,10 @@ cd "$ROOT"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "$ROOT has uncommitted changes; commit or stash them first" >&2; exit 1; }
 
 head_sha=$(git rev-parse HEAD) head_branch=$(git symbolic-ref --quiet --short HEAD || true)
-# The build the service runs: as recorded by the last restart here (confirmed), else the checkout (assumed).
-confirmed=0
-if [ -f "$STATE/running" ]; then read -r run_sha run_branch < "$STATE/running" || true; confirmed=1; else run_sha=$head_sha run_branch=$head_branch; fi
+# The build the service runs: the last one a restart here confirmed; before the first, the checkout, recorded now so a
+# failed first switch and its retry still roll back to it. A failed restart leaves the record as it was.
+[ -f "$STATE/running" ] || [ "$DRY" = 1 ] || echo "$head_sha $head_branch" > "$STATE/running"
+if [ -f "$STATE/running" ]; then read -r run_sha run_branch < "$STATE/running" || true; else run_sha=$head_sha run_branch=$head_branch; fi
 if [ "$ROLLBACK" = 1 ]; then
   [ -f "$STATE/previous" ] || { echo "no previous build recorded in $STATE/previous" >&2; exit 1; }
   read -r to_sha to_branch < "$STATE/previous" || true
@@ -58,9 +60,6 @@ else
   to_branch=$(git show-ref --verify --quiet "refs/heads/$REF" && echo "$REF" || true)
 fi
 git cat-file -e "$to_sha^{commit}" 2>/dev/null || { echo "commit $to_sha is gone" >&2; exit 1; }
-if [ "$confirmed" = 1 ] && [ "$to_sha" = "$run_sha" ] && [ "$to_sha" = "$head_sha" ] && [ "$(cat "$STATE/built" 2>/dev/null)" = "$to_sha" ]; then
-  echo "$PROFILE already runs ${to_sha:0:10}; nothing to do"; exit 0
-fi
 echo "switching $PROFILE from ${run_branch:-detached} ${run_sha:0:10} to ${to_branch:-detached} ${to_sha:0:10}"
 run() { printf '+ %s\n' "$*"; [ "$DRY" = 1 ] || "$@"; }
 [ "$DRY" = 1 ] && { echo "+ git checkout ${to_branch:-$to_sha}"; echo "+ pnpm build"; echo "+ scripts/dsh-superagent --profile $PROFILE restart"; exit 0; }

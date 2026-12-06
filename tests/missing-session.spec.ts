@@ -65,6 +65,28 @@ it('clears the stale archive entry on a later ensure when the first unarchive fa
   expect(h.controller.create).toHaveBeenCalledTimes(1)
 })
 
+it('delivers a queued input to a recreated worker only after its stale archive entry is cleared', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot fix the regression'))
+  await h.runtime.idle()
+  h.agents.delete(sessionId)
+  const { archived, unarchive } = archive(sessionId)
+  unarchive.mockRejectedValueOnce(new Error('registry busy'))
+  const note = (text: string) => h.runTool(h.runtime.masterId, 'orchestrator_ticket_note', { ticket_id: ticket.id, text })
+  h.deliveries.mockClear()
+  await note('First note.')
+  await h.runtime.idle()
+  // The first delivery recreated the Session but could not clear the entry: nothing reached the blocked worker.
+  expect([h.agents.has(sessionId), archived.has(sessionId)]).toEqual([true, true])
+  expect(h.deliveries.mock.calls.filter(([call]) => call.sessionId === sessionId)).toEqual([])
+  await note('Second note.')
+  await h.runtime.idle()
+  expect(archived.has(sessionId)).toBe(false)
+  const delivered = h.deliveries.mock.calls.filter(([call]) => call.sessionId === sessionId)
+  expect(delivered.map(([call]) => call.text).join('\n')).toContain('Second note.')
+  expect(h.deliveries.mock.invocationCallOrder[h.deliveries.mock.calls.findIndex(([call]) => call.sessionId === sessionId)])
+    .toBeGreaterThan(unarchive.mock.invocationCallOrder.at(-1)!)
+})
+
 it('keeps the archive when the create fails or DSH creates another id', async () => {
   const { archived, unarchive } = archive('worker-a', 'worker-b')
   h.controller.create.mockRejectedValueOnce(new Error('disk full'))
