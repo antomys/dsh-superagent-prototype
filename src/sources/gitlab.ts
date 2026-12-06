@@ -7,7 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { GitlabAccountsSchema } from '../deployment.ts'
 import { record } from '../kv.ts'
-import { pollMergeRequests, tracking } from './gitlab-mr.ts'
+import { approvalProblems, pollMergeRequests, tracking } from './gitlab-mr.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import { pause } from './poll.ts'
@@ -88,7 +88,10 @@ async function watch(source: SourceContext, signal: AbortSignal): Promise<void> 
       source.state.set(SINCE, started)
       idle = tracking(source) ? 0 : idle + 1
       const paused = idle >= IDLE_POLLS ? '; paused: no open ticket or merge request' : ''
-      source.report('gitlab', { state: 'ready', at: new Date().toISOString(), detail: where + '; ' + detail + paused })
+      // A merge request whose approvals cannot be read would never wake its ticket, so it is reported, not hidden.
+      const unread = approvalProblems(source)
+      if (unread.length) source.report('gitlab', { state: 'error', at: new Date().toISOString(), detail: where + '; approvals unread on ' + unread.join('; ') })
+      else source.report('gitlab', { state: 'ready', at: new Date().toISOString(), detail: where + '; ' + detail + paused })
       failures = 0
     } catch (error) {
       failures += 1

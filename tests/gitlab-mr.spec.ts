@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkMergeRequests, HEALTH_EVERY_MS, mergeRequestProblems, ownReply, pollMergeRequests, ticketBranch, ticketOf, tracking } from '../src/sources/gitlab-mr.ts'
+import { approvalProblems, checkMergeRequests, HEALTH_EVERY_MS, mergeRequestProblems, ownReply, pollMergeRequests, ticketBranch, ticketOf, tracking } from '../src/sources/gitlab-mr.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import type { Ticket } from '../src/core/index.ts'
 import type { GitlabAccount } from '../src/deployment.ts'
@@ -15,10 +15,11 @@ const mr = (iid: number, branch: string, state = 'opened', extra: Record<string,
 const note = (id: number, username: string, at: string, extra: Record<string, unknown> = {}) =>
   ({ id, body: 'Note ' + id, author: { username }, system: false, created_at: at, updated_at: at, ...extra })
 
-function fake(tickets: Ticket[], state = new Map<string, unknown>()) {
+/** `ids` stands for the engine's durable record of the Triggers it received; `state` for the plugin's store. */
+function fake(tickets: Ticket[], state = new Map<string, unknown>(), ids = new Set<string>()) {
   const subscriptions = new Map<string, string[]>()
   const bound: string[] = [], closed: string[] = [], received: { id: string; human: boolean; text: string; actor: { id: string } }[] = []
-  let mrs: unknown[] = [], discussions: Record<number, unknown[]> = {}, details: Record<number, unknown> = {}, approvers: Record<number, unknown[]> = {}
+  let crash = false, mrs: unknown[] = [], discussions: Record<number, unknown[]> = {}, details: Record<number, unknown> = {}, approvers: Record<number, unknown[]> = {}, approvalFields: Record<number, unknown> = {}
   const reads: string[] = []
   const ctx = {
     deployment: { gitlab },
@@ -31,14 +32,14 @@ function fake(tickets: Ticket[], state = new Map<string, unknown>()) {
         return JSON.stringify(items.slice((at - 1) * size, at * size))
       }
       const approvals = /merge_requests\/(\d+)\/approvals/.exec(path)
-      if (approvals) return JSON.stringify({ approved_by: (approvers[Number(approvals[1])] ?? []).map(user => ({ user })) })
+      if (approvals) return JSON.stringify({ ...approvalFields[Number(approvals[1])] as object, approved_by: (approvers[Number(approvals[1])] ?? []).map(user => ({ user })) })
       const discussion = /merge_requests\/(\d+)\/discussions/.exec(path)
       if (discussion) return page(discussions[Number(discussion[1])] ?? [])
-      const detail = /merge_requests\/(\d+)\?/.exec(path)
+      const detail = /merge_requests\/(\d+)(\?|$)/.exec(path)
       if (detail) { const iid = Number(detail[1]); return JSON.stringify(details[iid] ?? (mrs as { iid: number }[]).find(item => item.iid === iid)) }
       return page(path.includes('state=opened') ? (mrs as { state: string }[]).filter(item => item.state === 'opened') : mrs)
     } }) },
-    state: { get: (k: string) => state.get(k), set: (k: string, v: unknown) => { state.set(k, v) }, keys: () => [] },
+    state: { get: (k: string) => state.get(k), set: (k: string, v: unknown) => { if (v === undefined) state.delete(k); else state.set(k, v) }, keys: (family: { prefix: string }) => [...state.keys()].filter(item => item.startsWith(family.prefix)) },
     tickets: { list: () => tickets, open: () => tickets.filter(item => !item.ended), get: (id: string) => tickets.find(item => item.id === id),
       bindThread: (id: string, ref: { source: string; id: string }) => {
         const key = `${ref.source}:${ref.id}`
@@ -49,9 +50,17 @@ function fake(tickets: Ticket[], state = new Map<string, unknown>()) {
       },
       threadClosed: (ref: { id: string }, outcome: string) => { closed.push(`${ref.id} ${outcome}`) } },
     threads: { get: (key: string) => subscriptions.has(key) ? { subscriptions: subscriptions.get(key) } : undefined, describe: () => {} },
-    receive: async (trigger: never) => { received.push(trigger); return 'stored' },
+    receive: async (trigger: { id: string }) => {
+      if (ids.has(trigger.id)) return 'duplicate'
+      ids.add(trigger.id); received.push(trigger as never)
+      if (crash) throw new Error('crashed after the engine stored the Trigger')
+      return 'stored'
+    },
   } as unknown as SourceContext
-  return { ctx, bound, closed, received, reads, state,
+  return { ctx, bound, closed, received, reads, state, ids,
+    crash: (value: boolean) => { crash = value },
+    subscribe: (thread: string, ...tickets: string[]) => { subscriptions.set(thread, tickets) },
+    approvalFields: (iid: number, value: Record<string, unknown>) => { approvalFields[iid] = value },
     set: (list: unknown[], notes: Record<number, unknown[]> = {}) => { mrs = list; discussions = notes },
     detail: (iid: number, value: Record<string, unknown>) => { details[iid] = value },
     approve: (iid: number, ...users: { id: number; username: string; bot?: boolean }[]) => { approvers[iid] = users } }
@@ -165,6 +174,7 @@ describe('GitLab merge request tracking', () => {
 
   describe('approval wake', () => {
     const alice = { id: 11, username: 'alice' }, bob = { id: 12, username: 'bob' }
+    const thread = 'gitlab:dev/example-service!5'
     const setup = (extra: Partial<Ticket> = {}) => {
       const h = fake([ticket('t1', 'wait-units-abc', extra)])
       h.set([mr(5, 'PROJ-1-wait-units-abc')])
@@ -193,7 +203,7 @@ describe('GitLab merge request tracking', () => {
       const h = setup()
       h.approve(5, alice)
       await pollMergeRequests(h.ctx, gitlab, undefined)
-      const restarted = fake([ticket('t1', 'wait-units-abc')], h.state)
+      const restarted = fake([ticket('t1', 'wait-units-abc')], h.state, h.ids)
       restarted.set([mr(5, 'PROJ-1-wait-units-abc')])
       restarted.approve(5, alice)
       await pollMergeRequests(restarted.ctx, gitlab, past)
@@ -215,17 +225,6 @@ describe('GitLab merge request tracking', () => {
       await pollMergeRequests(h.ctx, gitlab, undefined)
       expect(h.received).toMatchObject([{ actor: { id: 'review_bot' }, human: true }])
     })
-    it('hands a ticket a person stopped nothing, and nothing for a merge request that is no longer open', async () => {
-      const stopped = setup({ ended: { by: 'human', reason: 'stop', at: past } } as never)
-      stopped.approve(5, alice)
-      await pollMergeRequests(stopped.ctx, gitlab, undefined)
-      expect(stopped.received).toEqual([])
-      const merged = setup()
-      merged.set([mr(5, 'PROJ-1-wait-units-abc', 'merged', { merged_at: past })])
-      merged.approve(5, alice)
-      await pollMergeRequests(merged.ctx, gitlab, undefined)
-      expect(merged.received).toEqual([])
-    })
     it('wakes again for an approval given again after it was revoked, and not when the revoke leaves others in place', async () => {
       const h = setup()
       h.approve(5, alice, bob)
@@ -238,6 +237,65 @@ describe('GitLab merge request tracking', () => {
       expect(h.received.map(t => t.actor.id)).toEqual(['alice', 'bob', 'alice'])
       expect(new Set(h.received.map(t => t.id)).size).toBe(3)
     })
+    it('repeats a wake lost to a crash under the same id, even after another approver revoked, so the engine drops the second', async () => {
+      const h = setup()
+      h.approve(5, bob)
+      await pollMergeRequests(h.ctx, gitlab, undefined)
+      h.approve(5, alice, bob)
+      h.crash(true)
+      await expect(pollMergeRequests(h.ctx, gitlab, past)).rejects.toThrow('crashed')
+      const restarted = fake([ticket('t1', 'wait-units-abc')], h.state, h.ids)
+      restarted.set([mr(5, 'PROJ-1-wait-units-abc')])
+      restarted.approve(5, alice)
+      await pollMergeRequests(restarted.ctx, gitlab, past)
+      expect(restarted.received).toEqual([])
+      expect([...h.received, ...restarted.received].filter(t => t.actor.id === 'alice')).toHaveLength(1)
+    })
+    it('wakes for an approval given after the merge request was closed and reopened', async () => {
+      const h = setup()
+      h.approve(5, alice)
+      await pollMergeRequests(h.ctx, gitlab, undefined)
+      h.set([mr(5, 'PROJ-1-wait-units-abc', 'closed', { closed_at: past })])
+      await pollMergeRequests(h.ctx, gitlab, past)
+      h.set([mr(5, 'PROJ-1-wait-units-abc')])
+      await pollMergeRequests(h.ctx, gitlab, past)
+      expect(h.received.map(t => t.actor.id)).toEqual(['alice', 'alice'])
+      expect(new Set(h.received.map(t => t.id)).size).toBe(2)
+    })
+    it('hands a ticket a person stopped nothing', async () => {
+      const stopped = setup({ ended: { by: 'human', reason: 'stop', at: past } } as never)
+      stopped.approve(5, alice)
+      await pollMergeRequests(stopped.ctx, gitlab, undefined)
+      await checkMergeRequests(stopped.ctx, gitlab, undefined, Date.now() + HEALTH_EVERY_MS)
+      expect(stopped.received).toEqual([])
+    })
+    it('still hands the approval to another ticket bound to the merge request while the one that owns its branch is stopped', async () => {
+      for (const sweep of [false, true]) {
+        const h = fake([ticket('t1', 'wait-units-abc', { ended: { by: 'human', reason: 'stop', at: past } } as never), ticket('t2', 'other-def')])
+        h.set([mr(5, 'PROJ-1-wait-units-abc')])
+        h.subscribe(thread, 't1', 't2')
+        h.approve(5, alice)
+        if (sweep) await checkMergeRequests(h.ctx, gitlab, undefined, Date.now() + HEALTH_EVERY_MS)
+        else await pollMergeRequests(h.ctx, gitlab, undefined)
+        expect(h.received.map(t => t.actor.id)).toEqual(['alice'])
+        expect(tracking(h.ctx)).toBe(true)
+      }
+    })
+    it('hands nothing for a merge request that merged after the list read it as open, whichever read shows it', async () => {
+      const detailMerged = setup()
+      detailMerged.detail(5, { iid: 5, state: 'merged', web_url: 'x' })
+      detailMerged.approve(5, alice)
+      await pollMergeRequests(detailMerged.ctx, gitlab, undefined)
+      const approvalsMerged = setup()
+      approvalsMerged.approvalFields(5, { state: 'merged' })
+      approvalsMerged.approve(5, alice)
+      await pollMergeRequests(approvalsMerged.ctx, gitlab, undefined)
+      const closed = setup()
+      closed.set([mr(5, 'PROJ-1-wait-units-abc', 'merged', { merged_at: past })])
+      closed.approve(5, alice)
+      await pollMergeRequests(closed.ctx, gitlab, undefined)
+      expect([detailMerged, approvalsMerged, closed].map(h => h.received)).toEqual([[], [], []])
+    })
     it('finds an approval the poll did not see because the merge request was not updated, at the next sweep', async () => {
       const h = setup()
       await pollMergeRequests(h.ctx, gitlab, undefined)
@@ -245,14 +303,45 @@ describe('GitLab merge request tracking', () => {
       await checkMergeRequests(h.ctx, gitlab, undefined, Date.now() + HEALTH_EVERY_MS)
       expect(h.received.map(t => t.actor.id)).toEqual(['alice'])
     })
-    it('does not let an approvals read that fails hold back the notes of the poll', async () => {
+    it('reports an approvals read that fails, with the merge request and the reason, keeps passing notes, and clears the report once it reads', async () => {
       const h = setup()
       await pollMergeRequests(h.ctx, gitlab, undefined)
       const read = h.ctx.commands.withSignal
-      h.ctx.commands.withSignal = () => ({ glab: async (args: string[]) => { if (args.at(-1)!.includes('/approvals')) throw new Error('403'); return read().glab(args) } }) as never
+      h.ctx.commands.withSignal = () => ({ glab: async (args: string[]) => { if (args.at(-1)!.includes('/approvals')) throw new Error('403 Forbidden'); return read().glab(args) } }) as never
       h.set([mr(5, 'PROJ-1-wait-units-abc')], { 5: [{ id: 'd1', notes: [note(2, 'alex', later(1000))] }] })
       await pollMergeRequests(h.ctx, gitlab, past)
       expect(h.received.map(t => t.text)).toEqual(['Note 2'])
+      expect(approvalProblems(h.ctx)).toEqual(['dev/example-service!5: Error: 403 Forbidden'])
+      h.ctx.commands.withSignal = read
+      h.approve(5, alice)
+      await pollMergeRequests(h.ctx, gitlab, past)
+      expect(approvalProblems(h.ctx)).toEqual([])
+      expect(h.received.map(t => t.actor.id)).toEqual(['alex', 'alice'])
+    })
+    it('reports an approvals answer it cannot read', async () => {
+      const h = setup()
+      h.approvalFields(5, {})
+      const read = h.ctx.commands.withSignal
+      h.ctx.commands.withSignal = () => ({ glab: async (args: string[]) => args.at(-1)!.includes('/approvals') ? '{"approved_by": 3}' : read().glab(args) }) as never
+      await pollMergeRequests(h.ctx, gitlab, undefined)
+      expect(approvalProblems(h.ctx)).toHaveLength(1)
+      expect(approvalProblems(h.ctx)[0]).toContain('dev/example-service!5')
+    })
+    it('forgets a merge request\'s approvers when its last wakeable ticket is stopped, and those of a merge request a complete sweep no longer finds', async () => {
+      const t = ticket('t1', 'wait-units-abc')
+      const h = fake([t, ticket('t2', 'other-def')])
+      h.set([mr(5, 'PROJ-1-wait-units-abc'), mr(6, 'PROJ-2-other-def')])
+      h.approve(5, alice)
+      h.approve(6, bob)
+      await pollMergeRequests(h.ctx, gitlab, undefined)
+      const kept = () => [...h.state.keys()].filter(item => item.startsWith('gitlab-mr-approved:')).sort()
+      expect(kept()).toEqual(['gitlab-mr-approved:dev/example-service!5', 'gitlab-mr-approved:dev/example-service!6'])
+      ;(t as { ended?: unknown }).ended = { by: 'human', reason: 'stop', at: past }
+      await pollMergeRequests(h.ctx, gitlab, past)
+      expect(kept()).toEqual(['gitlab-mr-approved:dev/example-service!6'])
+      h.set([])
+      await checkMergeRequests(h.ctx, gitlab, undefined, Date.now() + HEALTH_EVERY_MS)
+      expect(kept()).toEqual([])
     })
   })
 
