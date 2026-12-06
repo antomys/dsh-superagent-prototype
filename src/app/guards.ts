@@ -7,7 +7,7 @@ export interface ToolCall { name: string; arguments: unknown }
 const ATLASSIAN = 'mcp__atlassian__'
 /** The Atlassian tools that change an issue, which a worker may use on issues of its ticket's project only. */
 export const ISSUE_TOOLS: readonly string[] = ['addCommentToJiraIssue', 'transitionJiraIssue'].map(tool => ATLASSIAN + tool)
-const ISSUE_KEY = /^[A-Z][A-Z0-9_]*-\d+$/
+const ISSUE_KEY = /^[A-Za-z][A-Za-z0-9_]*-\d+$/
 
 /** The keys of the Jira issues `ticket` belongs to: the issues it was accepted from, which its replies go to, and the ones it follows. */
 export function ticketIssues(ticket: Pick<Ticket, 'channels' | 'follows'>): Set<string> {
@@ -19,18 +19,25 @@ export function ticketIssues(ticket: Pick<Ticket, 'channels' | 'follows'>): Set<
 
 /**
  * The refusal for a call that comments on or transitions an issue the ticket does not belong to, `undefined` for any other call.
- * The issue must be named by its key: an id has no project to compare, so it is refused too. Any issue in a project of one of the ticket's issues is allowed.
+ * The issue must be named by its key: an id has no project to compare, so it is refused too. Any issue in a project of one of the
+ * ticket's issues is allowed, on the Jira `site` the Source uses only: project keys are local to a site, so the call must name that
+ * site as its cloudId.
  */
-export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { name, arguments: input }: ToolCall): string | undefined {
+export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { name, arguments: input }: ToolCall, site: string): string | undefined {
   if (!ISSUE_TOOLS.includes(name)) return undefined
-  const target = (input as { issueIdOrKey?: unknown } | null | undefined)?.issueIdOrKey
+  const args = (input ?? {}) as { issueIdOrKey?: unknown; cloudId?: unknown }
+  const tool = name.slice(ATLASSIAN.length)
   const projects = new Set([...ticketIssues(ticket)].map(key => key.split('-')[0]!))
   const where = projects.size ? `issues in project ${[...projects].join(', ')}` : 'no issue, as this ticket did not start on Jira'
-  if (typeof target !== 'string' || !ISSUE_KEY.test(target.trim().toUpperCase())) {
-    return `${name.slice(ATLASSIAN.length)} refused: name the issue by its key, such as ABC-123; a worker may act on ${where} only`
+  const target = typeof args.issueIdOrKey === 'string' ? args.issueIdOrKey.trim() : ''
+  if (!ISSUE_KEY.test(target)) {
+    return `${tool} refused: name the issue by its key, such as ABC-123; a worker may act on ${where} only`
   }
-  if (!projects.has(target.trim().toUpperCase().split('-')[0]!)) {
-    return `${name.slice(ATLASSIAN.length)} refused: ${target} is not in this ticket's project; a worker may act on ${where} only`
+  if (!projects.has(target.toUpperCase().split('-')[0]!)) {
+    return `${tool} refused: ${target} is not in this ticket's project; a worker may act on ${where} only`
+  }
+  if (!site || typeof args.cloudId !== 'string' || args.cloudId.trim().toLowerCase() !== site.toLowerCase()) {
+    return `${tool} refused: pass the Jira site ${site || '(not configured)'} as cloudId; a worker may act on the ticket's own Jira site only`
   }
   return undefined
 }
