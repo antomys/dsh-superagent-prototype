@@ -39,8 +39,8 @@ const PENDING = family<{ user: number; username: string; approval: string }[], [
  * approval) and whether it stands now, so only a revoke a poll saw makes the next approval a new one.
  */
 const OCCURRENCE = family<Record<string, { n: number; here: boolean }>, [mr: string]>('gitlab-mr-occurrence:')
-/** Why a merge request's approvals could not be read, by Thread id, until they can be. */
-const UNREAD = record<Record<string, string>>('gitlab-mr-approvals-unread')
+/** Why a merge request's approvals could not be read, and how many reads in a row failed, by Thread id, until they can be. */
+const UNREAD = record<Record<string, { reason: string; count: number }>>('gitlab-mr-approvals-unread')
 /** How often the open merge requests are checked for problems. */
 export const HEALTH_EVERY_MS = 10 * 60_000
 /** A worker's reply can land a little after its turn ended. */
@@ -147,11 +147,12 @@ function forget(ctx: SourceContext, thread: string): void {
 }
 function setUnread(ctx: SourceContext, thread: string, reason: string | undefined): void {
   const { [thread]: previous, ...rest } = ctx.state.get(UNREAD) ?? {}
-  if (previous !== reason) ctx.state.set(UNREAD, reason === undefined ? rest : { ...rest, [thread]: reason })
+  if (reason !== undefined) ctx.state.set(UNREAD, { ...rest, [thread]: { reason, count: (previous?.count ?? 0) + 1 } })
+  else if (previous) ctx.state.set(UNREAD, rest)
 }
-/** The merge requests whose approvals cannot be read, with the reason; the Source reports them in its health. */
-export const approvalProblems = (ctx: Pick<SourceContext, 'state'>): string[] =>
-  Object.entries(ctx.state.get(UNREAD) ?? {}).map(([thread, reason]) => `${thread}: ${reason}`)
+/** The merge requests whose approvals could not be read in at least `failures` reads in a row, with the reason; the Source reports them in its health. */
+export const approvalProblems = (ctx: Pick<SourceContext, 'state'>, failures = 1): string[] =>
+  Object.entries(ctx.state.get(UNREAD) ?? {}).filter(([, unread]) => unread.count >= failures).map(([thread, unread]) => `${thread}: ${unread.reason}`)
 
 /**
  * Hands the tickets bound to an open merge request one human Trigger per approval the engine has not received, as a person's

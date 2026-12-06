@@ -435,6 +435,28 @@ describe('GitLab merge request tracking', () => {
       expect(approvalProblems(h.ctx)).toEqual([])
       expect(h.received.map(t => t.actor.id)).toEqual(['alex', 'alice'])
     })
+    it('counts consecutive failed approvals reads per merge request, so the Source reports an error only from the third, and a read that works starts the count again', async () => {
+      const h = setup()
+      await pollProject(h.ctx, gitlab, 'dev/example-service', past)
+      const read = h.ctx.commands.withSignal
+      let fail = true
+      h.ctx.commands.withSignal = () => ({ glab: async (args: string[]) => {
+        if (fail && args.at(-1)!.includes('/approvals')) throw new Error('403 Forbidden')
+        return read().glab(args)
+      } }) as never
+      const poll = () => pollProject(h.ctx, gitlab, 'dev/example-service', past)
+      await poll()
+      await poll()
+      expect([approvalProblems(h.ctx).length, approvalProblems(h.ctx, 3).length]).toEqual([1, 0])
+      await poll()
+      expect(approvalProblems(h.ctx, 3)).toEqual(['dev/example-service!5: Error: 403 Forbidden'])
+      fail = false
+      await poll()
+      expect(approvalProblems(h.ctx)).toEqual([])
+      fail = true
+      await poll()
+      expect([approvalProblems(h.ctx).length, approvalProblems(h.ctx, 3).length]).toEqual([1, 0])
+    })
     it('reports an approvals answer it cannot read', async () => {
       const h = setup()
       h.approvalFields(5, {})
