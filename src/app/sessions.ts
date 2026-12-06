@@ -54,15 +54,20 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 /**
- * Tools of dsh-atlassian-plugin, when it is installed and signed in, so a worker reads its Jira issue with comments, links and
- * linked Confluence pages, and publishes a Confluence page its issue asks for (operator choice; the Jira skill bounds where).
- * creates a Jira issue the operator asks for, and moves its own finished issue to Done (operator choice; the Jira skill bounds
- * when). None comments on or edits an issue: the Jira Source alone comments on one.
+ * The read-only tools of dsh-atlassian-plugin, when it is installed and signed in, so a worker or the main Session reads a
+ * Jira issue with comments, links and linked Confluence pages.
  */
 const READ_ATLASSIAN_TOOLS = ['getJiraIssue', 'searchJiraIssuesUsingJql', 'getJiraIssueRemoteIssueLinks', 'getConfluencePage',
   'getConfluencePageFooterComments', 'searchConfluenceUsingCql', 'getAccessibleAtlassianResources', 'lookupJiraAccountId',
-  'createConfluencePage', 'updateConfluencePage', 'createJiraIssue', 'getJiraProjectIssueTypesMetadata',
-  'getTransitionsForJiraIssue', 'transitionJiraIssue']
+  'getJiraProjectIssueTypesMetadata', 'getTransitionsForJiraIssue']
+  .map(tool => `mcp__atlassian__${tool}`)
+/**
+ * The writing tools of dsh-atlassian-plugin, which act as the person signed in to it: a worker publishes a Confluence page its
+ * issue asks for, creates a Jira issue the operator asks for, and moves its own finished issue to Done (operator choice; the
+ * Jira skill bounds where and when). Only workers get them, never the main Session. None comments on or edits an issue: the
+ * Jira Source alone comments on one.
+ */
+const WRITE_ATLASSIAN_TOOLS = ['createConfluencePage', 'updateConfluencePage', 'createJiraIssue', 'transitionJiraIssue']
   .map(tool => `mcp__atlassian__${tool}`)
 /**
  * The read-only tools of dsh-gitlab-plugin, when it is installed, so a worker or the main Session reads a merge request's head,
@@ -78,7 +83,15 @@ const READ_GITLAB_TOOLS = ['gitlab_read', 'gitlab_get_merge_request', 'gitlab_ge
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent',
-  ...READ_ATLASSIAN_TOOLS, ...READ_GITLAB_TOOLS]
+  ...READ_ATLASSIAN_TOOLS, ...WRITE_ATLASSIAN_TOOLS, ...READ_GITLAB_TOOLS]
+/**
+ * The DSH tools the main Session works with: skills, reading, the shell and its jobs, delegation to subagents and schedules
+ * (operator choice, see cordis.patch.yml), and the read-only Atlassian and GitLab tools. `wait_agent` is left out: what the
+ * main Session waits for comes to it by itself (see NO_WAIT).
+ */
+const MAIN_TOOLS = ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill',
+  'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent',
+  'schedule_create', 'schedule_edit', 'schedule_list', 'schedule_view', ...READ_ATLASSIAN_TOOLS, ...READ_GITLAB_TOOLS]
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
   + 'end the turn instead of waiting for them.'
@@ -279,7 +292,9 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', ...READ_GITLAB_TOOLS.filter(name => agent.ctx.tools.get(name, scopeParentOf(agent)))] }),
+      // Only tools the profile has can be named; its own tools, such as a local subagent tool, are not masked anyway.
+      const parent = scopeParentOf(agent)
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: MAIN_TOOLS.filter(name => agent.ctx.tools.get(name, parent)) }),
         agent.ctx.tools.guard(execution => noWait(execution, () => this.routed(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.

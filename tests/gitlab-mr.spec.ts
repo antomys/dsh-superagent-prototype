@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkMergeRequests, HEALTH_EVERY_MS, mergeRequestProblems, ownReply, pollMergeRequests, ticketBranch, tracking } from '../src/sources/gitlab-mr.ts'
+import { checkMergeRequests, HEALTH_EVERY_MS, mergeRequestProblems, ownReply, pollMergeRequests, ticketBranch, ticketOf, tracking } from '../src/sources/gitlab-mr.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import type { Ticket } from '../src/core/index.ts'
 import type { GitlabAccount } from '../src/deployment.ts'
@@ -26,11 +26,16 @@ function fake(tickets: Ticket[]) {
     commands: { withSignal: () => ({ glab: async (args: string[]) => {
       const path = args.at(-1)!
       reads.push(path)
+      // A list answers one page, as GitLab does.
+      const page = (items: unknown[]) => {
+        const at = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1), size = Number(/per_page=(\d+)/.exec(path)?.[1] ?? 20)
+        return JSON.stringify(items.slice((at - 1) * size, at * size))
+      }
       const discussion = /merge_requests\/(\d+)\/discussions/.exec(path)
-      if (discussion) return JSON.stringify(discussions[Number(discussion[1])] ?? [])
+      if (discussion) return page(discussions[Number(discussion[1])] ?? [])
       const detail = /merge_requests\/(\d+)\?/.exec(path)
       if (detail) { const iid = Number(detail[1]); return JSON.stringify(details[iid] ?? (mrs as { iid: number }[]).find(item => item.iid === iid)) }
-      return JSON.stringify(mrs)
+      return page(mrs)
     } }) },
     state: { get: (k: string) => state.get(k), set: (k: string, v: unknown) => { state.set(k, v) }, keys: () => [] },
     tickets: { list: () => tickets, open: () => tickets.filter(item => !item.ended), get: (id: string) => tickets.find(item => item.id === id),
@@ -92,6 +97,68 @@ describe('GitLab merge request tracking', () => {
     await pollMergeRequests(h.ctx, gitlab, past)
     expect(tracking(h.ctx)).toBe(false)
     expect(tracking(fake([ticket('t2', 'live')]).ctx)).toBe(true)
+  })
+
+  it('compares note times as instants, whatever offset GitLab writes them with', async () => {
+    const h = fake([ticket('t1', 'wait-units-abc')])
+    h.set([mr(5, 'PROJ-1-wait-units-abc')])
+    await pollMergeRequests(h.ctx, gitlab, undefined)
+    // An hour from now, written at -05:00: as text it sorts before the UTC time the merge request was first seen.
+    const at = new Date(Date.now() + 3600_000 - 5 * 3600_000).toISOString().replace('Z', '-05:00')
+    h.set([mr(5, 'PROJ-1-wait-units-abc')], { 5: [{ id: 'd1', notes: [note(2, 'alex', at)] }] })
+    await pollMergeRequests(h.ctx, gitlab, past)
+    expect(h.received).toMatchObject([{ actor: { id: 'alex' } }])
+  })
+  it('passes notes written on a merge request before it was first polled, after the previous poll', async () => {
+    const h = fake([ticket('t1', 'wait-units-abc')])
+    h.set([])
+    await pollMergeRequests(h.ctx, gitlab, undefined)
+    const since = new Date(Date.now() - 60_000).toISOString()
+    h.set([mr(5, 'PROJ-1-wait-units-abc')], { 5: [{ id: 'd0', notes: [note(1, 'alex', past)] }, { id: 'd1', notes: [note(2, 'alex', new Date(Date.now() - 30_000).toISOString())] }] })
+    await pollMergeRequests(h.ctx, gitlab, since)
+    expect(h.received.map(t => t.text)).toEqual(['Note 2'])
+  })
+  it('reads every page of merge requests and of a merge request\'s discussions', async () => {
+    const h = fake([ticket('t1', 'wait-units-abc')])
+    const others = Array.from({ length: 100 }, (_, i) => mr(100 + i, 'other-' + i))
+    h.set([...others, mr(5, 'PROJ-1-wait-units-abc')])
+    await pollMergeRequests(h.ctx, gitlab, undefined)
+    expect(h.bound).toEqual(['t1 gitlab:dev/example-service!5'])
+    const old = Array.from({ length: 100 }, (_, i) => ({ id: 'd' + i, notes: [note(1000 + i, 'alex', past)] }))
+    h.set([mr(5, 'PROJ-1-wait-units-abc')], { 5: [...old, { id: 'last', notes: [note(2, 'alex', later(1000))] }] })
+    await pollMergeRequests(h.ctx, gitlab, past)
+    expect(h.received.map(t => t.text)).toEqual(['Note 2'])
+  })
+  it('stops tracking a merge request once a person stops its ticket, so polling can pause', async () => {
+    const t = ticket('t1', 'done-abc', { ended: { by: 'executor' } } as never)
+    const h = fake([t])
+    h.set([mr(7, 'PROJ-2-done-abc')])
+    await pollMergeRequests(h.ctx, gitlab, undefined)
+    expect(tracking(h.ctx)).toBe(true)
+    ;(t as { ended?: unknown }).ended = { by: 'human' }
+    await pollMergeRequests(h.ctx, gitlab, past)
+    expect(tracking(h.ctx)).toBe(false)
+  })
+  it('sets the tracked merge requests to the open ones a complete sweep finds', async () => {
+    const h = fake([ticket('t1', 'done-abc', { ended: { by: 'executor' } } as never)])
+    h.set([mr(7, 'PROJ-2-done-abc')])
+    await pollMergeRequests(h.ctx, gitlab, undefined)
+    expect(tracking(h.ctx)).toBe(true)
+    // Closed without the poll seeing it: no longer among the open ones.
+    h.set([])
+    await checkMergeRequests(h.ctx, gitlab, undefined, Date.now() + HEALTH_EVERY_MS)
+    expect(tracking(h.ctx)).toBe(false)
+  })
+  it('matches a branch by its last segment, with or without an issue key, and prefers an open ticket', () => {
+    const named = (name: string) => ({ execution: { name } }) as never
+    expect(ticketBranch(named('fix-bug'), 'feat/fix-bug')).toBe(true)
+    expect(ticketBranch(named('fix-bug'), 'feat/PROJ-12-fix-bug')).toBe(true)
+    expect(ticketBranch(named('fix-bug'), 'proj-12-fix-bug')).toBe(true)
+    expect(ticketBranch(named('fix'), 'PROJ-2-auth-fix')).toBe(false)
+    expect(ticketBranch(named('a.b'), 'PROJ-2-axb')).toBe(false)
+    const ended = ticket('t1', 'fix-bug', { ended: { by: 'executor' } } as never), open = ticket('t2', 'fix-bug')
+    expect(ticketOf(fake([ended, open]).ctx, 'PROJ-3-fix-bug')?.id).toBe('t2')
+    expect(ticketOf(fake([ended]).ctx, 'PROJ-3-fix-bug')?.id).toBe('t1')
   })
 
   describe('merge request problems', () => {

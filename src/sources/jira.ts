@@ -41,8 +41,10 @@ export function atlassianCaller(tools: ToolRegistry): AtlassianCall & { accepts(
     const id = 'dsh-superagent-jira-' + ++calls
     const exec = { callId: id, rootCallId: id, token: id, name: TOOL_PREFIX + tool, args, signal: signal ?? new AbortController().signal,
       deferContext: () => {}, concludeTurn: () => {} }
-    const value = await definition.execute(args, exec) as { content?: { type?: string; text?: string }[] }
-    return (value.content ?? []).flatMap(block => block.type === 'text' && block.text ? [block.text] : []).join('\n')
+    const value = await definition.execute(args, exec) as { content?: { type?: string; text?: string }[]; isError?: boolean }
+    const text = (value.content ?? []).flatMap(block => block.type === 'text' && block.text ? [block.text] : []).join('\n')
+    if (value.isError) throw new Error(`${tool} failed: ${text || 'no detail'}`)
+    return text
   }
   return Object.assign(call, { accepts: (tool: string, parameter: string) => !!tools.get(TOOL_PREFIX + tool)?.parameters?.properties?.[parameter] })
 }
@@ -60,7 +62,14 @@ type Issue = z.infer<typeof IssueSchema>
 type Comment = NonNullable<Issue['fields']['comment']>['comments'][number]
 const SearchSchema = z.looseObject({ issues: z.array(z.unknown()).default([]), isLast: z.boolean().nullish(), nextPageToken: z.string().nullish() })
 
-const json = (text: string): unknown => JSON.parse(text.slice(text.indexOf('{')))
+/** The JSON object in a tool's text; a text without one is an error the tool printed, thrown as it is. */
+const json = (text: string): unknown => {
+  const start = text.indexOf('{')
+  if (start === -1) throw new Error(text.trim() || 'The Atlassian tool returned nothing')
+  return JSON.parse(text.slice(start))
+}
+/** Issue keys per `key in (…)` query, so one long list does not make one long query. */
+const KEYS_PER_QUERY = 50
 const textOf = (value: unknown): string => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value)
 const cut = (text: string): string => text.length > TEXT_MAX ? text.slice(0, TEXT_MAX) + '\n… (cut; read the issue for the rest)' : text
 const siteOf = (config: JiraConfig): string => config.cloudId || config.site
@@ -194,6 +203,10 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
     for (const item of page.issues) { const parsed = IssueSchema.safeParse(item); if (parsed.success) issues.push(parsed.data) }
     token = page.isLast === false && page.nextPageToken ? page.nextPageToken : undefined
   } while (token && issues.length < 1000 && !signal?.aborted)
+  // A poll cut short by a stop changes nothing: the issues it did not read would count as no longer matching.
+  if (signal?.aborted) return 'stopped'
+  // Past the cap, the issues not read are not known to have stopped matching.
+  const complete = token === undefined
   const before = ctx.state.get(MATCHING)
   const now = new Set(issues.map(issue => issue.key))
   if (!before) {
@@ -214,7 +227,8 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
     ctx.state.set(MATCHING, matching)
     started += 1
   }
-  for (const [issueKey, seen] of Object.entries(matching)) if (seen.present && !now.has(issueKey)) matching[issueKey] = { ...seen, present: false }
+  if (signal?.aborted) return issues.length + ' issues matching; ' + started + ' new; stopped'
+  if (complete) for (const [issueKey, seen] of Object.entries(matching)) if (seen.present && !now.has(issueKey)) matching[issueKey] = { ...seen, present: false }
   ctx.state.set(MATCHING, matching)
   return issues.length + ' issues matching; ' + started + ' new'
 }
@@ -233,11 +247,34 @@ export async function pollComments(ctx: SourceContext, call: AtlassianCall, conf
   if (!keys.length) return 0
   const own = new Set(ctx.state.keys(SENT).map(sent => ctx.state.get(sent)))
   let passed = 0
-  let token: string | undefined
-  do {
-    const page = SearchSchema.parse(json(await call('searchJiraIssuesUsingJql', { cloudId: siteOf(config), jql: 'key in (' + keys.join(',') + ')',
-      maxResults: 100, fields: ['summary', 'status', 'project', 'updated', 'comment'], responseContentFormat: 'markdown', ...token ? { nextPageToken: token } : {} }, signal)))
-    for (const item of page.issues) {
+  // Jira refuses a whole `key in (…)` query when one key is gone or unreadable: a refused batch is read key by key, skipping
+  // the keys refused alone. When every key is refused, the error is Jira's or the plugin's, not a key's: it is thrown.
+  const read = async (batch: string[]): Promise<unknown[]> => {
+    try { return await search(batch) } catch (error) {
+      if (batch.length === 1 || signal?.aborted) throw error
+      const issues: unknown[] = []
+      let failed = 0
+      for (const issueKey of batch) {
+        if (signal?.aborted) break
+        try { issues.push(...await search([issueKey])) } catch { failed += 1 }
+      }
+      if (failed === batch.length) throw error
+      return issues
+    }
+  }
+  const search = async (batch: string[]): Promise<unknown[]> => {
+    const issues: unknown[] = []
+    let token: string | undefined
+    do {
+      const page = SearchSchema.parse(json(await call('searchJiraIssuesUsingJql', { cloudId: siteOf(config), jql: 'key in (' + batch.join(',') + ')',
+        maxResults: 100, fields: ['summary', 'status', 'project', 'updated', 'comment'], responseContentFormat: 'markdown', ...token ? { nextPageToken: token } : {} }, signal)))
+      issues.push(...page.issues)
+      token = page.isLast === false && page.nextPageToken ? page.nextPageToken : undefined
+    } while (token && !signal?.aborted)
+    return issues
+  }
+  for (let at = 0; at < keys.length && !signal?.aborted; at += KEYS_PER_QUERY) {
+    for (const item of await read(keys.slice(at, at + KEYS_PER_QUERY))) {
       const parsed = IssueSchema.safeParse(item)
       const thread = parsed.success ? threads.get(parsed.data.key) : undefined
       if (!parsed.success || !thread) continue
@@ -251,8 +288,7 @@ export async function pollComments(ctx: SourceContext, call: AtlassianCall, conf
         if (await ctx.receive(commentTrigger(parsed.data, comment, human, config)) === 'stored') passed += 1
       }
     }
-    token = page.isLast === false && page.nextPageToken ? page.nextPageToken : undefined
-  } while (token && !signal?.aborted)
+  }
   return passed
 }
 

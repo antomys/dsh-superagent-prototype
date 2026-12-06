@@ -161,7 +161,8 @@ export async function resolveGitlabDeployment(machine: Machine, gitlab: unknown,
     if (level < DEVELOPER) throw new SetupError('gitlabRepositoryReadOnly', { account: agent.username, repository: access.path_with_namespace, host })
     repositories.push({ path: access.path_with_namespace, url: access.http_url_to_repo, defaultBranch: access.default_branch ?? '' })
   }
-  const email = agent.commit_email || agent.email || agent.public_email || ''
+  // Without an email GitLab shows, commit as the account's private commit address, which GitLab attributes to it.
+  const email = agent.commit_email || agent.email || agent.public_email || `${agent.id}-${agent.username}@users.noreply.${host.replace(/:\d+$/, '')}`
   return { ...machine, repository: repositories[0]!.path,
     gitlab: { cli, host, login: agent.username, name: agent.name || agent.username, email, repositories } }
 }

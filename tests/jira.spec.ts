@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { pollJira, issueTrigger, pollComments } from '../src/sources/jira.ts'
+import { atlassianCaller, pollJira, issueTrigger, pollComments } from '../src/sources/jira.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 
 const config = { site: 'acme.atlassian.net', cloudId: '', jql: 'assignee = currentUser()', pollSeconds: 60, failuresBeforeError: 3 }
@@ -60,6 +60,56 @@ describe('Jira Source', () => {
     expect(received.map(t => [t.text, t.human])).toEqual([['Automation', false], ['Approved', true], [expect.stringContaining('mentioned this issue'), false]])
     expect(received[1]!.meta).toMatchObject({ key: 'PROJ-7', kind: 'comment', commentId: '104' })
     expect(await pollComments(ctx, call, config)).toBe(0)
+  })
+  it('changes nothing when a poll is stopped between pages, so the issues it did not read do not start work again', async () => {
+    const { ctx, received } = fake()
+    await pollJira(ctx, search(['PROJ-1', 'PROJ-2']), config)
+    const controller = new AbortController()
+    const paged = async (_tool: string, args: Record<string, unknown>) => {
+      if (args.nextPageToken) throw new Error('the second page is not read once stopped')
+      controller.abort()
+      return JSON.stringify({ issues: [issue('PROJ-1')], isLast: false, nextPageToken: 'p2' })
+    }
+    expect(await pollJira(ctx, paged, config, controller.signal)).toBe('stopped')
+    await pollJira(ctx, search(['PROJ-1', 'PROJ-2']), config)
+    expect(received).toHaveLength(0)
+  })
+  it('keeps issues past the read cap as matching rather than as having left', async () => {
+    const { ctx, received } = fake()
+    const many = Array.from({ length: 1001 }, (_, i) => 'PROJ-' + (i + 1))
+    await pollJira(ctx, search(many), config)
+    // A capped poll: ten pages of 100, then more remain.
+    const capped = async (_tool: string, args: Record<string, unknown>) => {
+      const page = Number(args.nextPageToken ?? 0)
+      return JSON.stringify({ issues: many.slice(page * 100, page * 100 + 100).map(issue), isLast: false, nextPageToken: String(page + 1) })
+    }
+    await pollJira(ctx, capped, config)
+    await pollJira(ctx, search(many), config)
+    expect(received).toHaveLength(0)
+  })
+  it('throws what an Atlassian tool reports instead of a JSON error', async () => {
+    const tool = (value: unknown) => atlassianCaller({ get: () => ({ execute: async () => value }) })
+    await expect(tool({ content: [{ type: 'text', text: 'Unauthorized' }], isError: true })('searchJiraIssuesUsingJql', {})).rejects.toThrow('searchJiraIssuesUsingJql failed: Unauthorized')
+    const { ctx } = fake()
+    await expect(pollJira(ctx, async () => 'Rate limit exceeded', config)).rejects.toThrow('Rate limit exceeded')
+  })
+  it('reads a refused batch of issues key by key, skipping a key Jira refuses, and throws when Jira refuses every key', async () => {
+    const received: { meta: Record<string, unknown> }[] = []
+    const ctx = { state: { get: () => undefined, keys: () => [] },
+      receive: async (trigger: { meta: Record<string, unknown> }) => { received.push(trigger); return 'stored' },
+      threads: { subscribed: () => ['PROJ-7', 'PROJ-9'].map(id => ({ ref: { source: 'jira', id }, createdAt: '2026-01-02T00:00:00.000Z', subscriptions: ['t1'] })) } } as unknown as SourceContext
+    const comments = [{ id: '201', author: { accountId: 'acc-1', accountType: 'atlassian' }, body: 'Ping', created: '2026-01-03T12:00:00.000+0000' }]
+    const jqls: string[] = []
+    const call = async (_tool: string, args: Record<string, unknown>) => {
+      const jql = String(args.jql)
+      jqls.push(jql)
+      if (jql.includes('PROJ-9')) throw new Error("An issue with key 'PROJ-9' does not exist")
+      return JSON.stringify({ issues: [{ ...issue('PROJ-7'), fields: { ...issue('PROJ-7').fields, comment: { comments } } }], isLast: true })
+    }
+    expect(await pollComments(ctx, call, config)).toBe(1)
+    expect(jqls).toEqual(['key in (PROJ-7,PROJ-9)', 'key in (PROJ-7)', 'key in (PROJ-9)'])
+    expect(received[0]!.meta).toMatchObject({ key: 'PROJ-7', commentId: '201' })
+    await expect(pollComments(ctx, async () => { throw new Error('Jira is down') }, config)).rejects.toThrow('Jira is down')
   })
   it('asks nothing when no ticket follows an issue', async () => {
     const ctx = { state: { keys: () => [] }, threads: { subscribed: () => [] } } as unknown as SourceContext

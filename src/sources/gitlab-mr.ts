@@ -31,6 +31,9 @@ const OWN_REPLY_GRACE_MS = 2 * 60_000
 /** The first poll looks this far back for merge requests. */
 const FIRST_LOOKBACK_MS = 30 * 24 * 3600_000
 const TEXT_MAX = 30_000
+/** GitLab's largest page; a list is read page by page up to `MAX_PAGES`. */
+const PER_PAGE = 100
+const MAX_PAGES = 50
 
 const UserSchema = z.looseObject({ username: z.string(), name: z.string().nullish(), bot: z.boolean().nullish() })
 const MergeRequestSchema = z.looseObject({
@@ -54,9 +57,24 @@ type Note = z.infer<typeof NoteSchema>
 
 /** The Thread id of a merge request, such as `group/project!12`; its key is `gitlab:group/project!12`. */
 export const mergeRequestThread = (project: string, iid: number): string => `${project}!${iid}`
-/** True when `branch` is the ticket's: the prepared branch is the issue key, a dash, and the ticket's short name. */
-export const ticketBranch = (ticket: Pick<Ticket, 'execution'>, branch: string): boolean =>
-  !!ticket.execution?.name && (branch === ticket.execution.name || branch.endsWith('-' + ticket.execution.name))
+const escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+/**
+ * True when `branch` is the ticket's: its last path segment is the ticket's short name, or an issue key, a dash and the short
+ * name, as the prepared branch is (`PROJ-12-<name>`, `feat/PROJ-12-<name>` or `agent/<name>`).
+ */
+export function ticketBranch(ticket: Pick<Ticket, 'execution'>, branch: string): boolean {
+  const name = ticket.execution?.name
+  if (!name) return false
+  const leaf = branch.split('/').at(-1) ?? ''
+  return leaf === name || new RegExp(`^[A-Za-z][A-Za-z0-9_]*-\\d+-${escape(name)}$`).test(leaf)
+}
+/** The ticket a branch belongs to: an open one before an ended one, the newest first among each. */
+export function ticketOf(ctx: Pick<SourceContext, 'tickets'>, branch: string): Ticket | undefined {
+  const matching = ctx.tickets.list().filter(item => ticketBranch(item, branch))
+  return matching.find(item => liveTicket(item)) ?? matching[0]
+}
+/** Whether ISO time `a` is after `b`, whatever offsets they carry; an unreadable time counts as after. */
+const isAfter = (a: string, b: string): boolean => { const x = Date.parse(a), y = Date.parse(b); return Number.isNaN(x) || Number.isNaN(y) || x > y }
 /** True when the agent account wrote the note during one of the ticket's assignments, or shortly after it ended. */
 export function ownReply(ticket: Ticket, note: Pick<Note, 'author' | 'created_at'>, login: string, now: number): boolean {
   if (note.author.username.toLowerCase() !== login.toLowerCase()) return false
@@ -85,21 +103,40 @@ const encode = (project: string): string => encodeURIComponent(project)
 async function json<T>(ctx: SourceContext, schema: z.ZodType<T>, path: string, signal?: AbortSignal): Promise<T> {
   return schema.parse(JSON.parse(await ctx.commands.withSignal(signal).glab(['api', '--hostname', ctx.deployment.gitlab!.host, path])))
 }
+/** Every page of a GitLab list (`path` already has a query), up to `MAX_PAGES` of `PER_PAGE`. */
+async function list<T>(ctx: SourceContext, schema: z.ZodType<T>, path: string, signal?: AbortSignal): Promise<T[]> {
+  const items: T[] = []
+  for (let page = 1; page <= MAX_PAGES && !signal?.aborted; page++) {
+    const batch = await json(ctx, z.array(schema), `${path}&per_page=${PER_PAGE}&page=${page}`, signal)
+    items.push(...batch)
+    if (batch.length < PER_PAGE) break
+  }
+  return items
+}
+/** Drops a merge request from the tracked open ones. */
+function untrack(ctx: SourceContext, thread: string): void {
+  const open = ctx.state.get(OPEN) ?? []
+  if (open.includes(thread)) ctx.state.set(OPEN, open.filter(item => item !== thread))
+}
 
 /**
  * One poll of one project: the agent's merge requests updated since `since`. Each one on a ticket's branch binds to that ticket
- * (an ended ticket only subscribes), passes its new notes, and reports its merge or close.
+ * (an ended ticket only subscribes), passes its new notes, and reports its merge or close. Notes are passed on from `since`,
+ * which trails the previous poll, so none written before a merge request was first polled is lost; on the `first` poll,
+ * which looks back a long way, from now, so history does not resume tickets.
  * @returns how many notes it passed on.
  */
-export async function pollProject(ctx: SourceContext, gitlab: GitlabAccount, project: string, since: string, signal?: AbortSignal): Promise<number> {
-  const mrs = await json(ctx, z.array(MergeRequestSchema), `projects/${encode(project)}/merge_requests?author_username=${encodeURIComponent(gitlab.login)}` +
-    `&updated_after=${encodeURIComponent(since)}&order_by=updated_at&per_page=100`, signal)
+export async function pollProject(ctx: SourceContext, gitlab: GitlabAccount, project: string, since: string, signal?: AbortSignal, first = false): Promise<number> {
+  const mrs = await list(ctx, MergeRequestSchema, `projects/${encode(project)}/merge_requests?author_username=${encodeURIComponent(gitlab.login)}` +
+    `&updated_after=${encodeURIComponent(since)}&order_by=updated_at`, signal)
   let passed = 0
   for (const mr of mrs) {
     if (signal?.aborted) break
-    const ticket = ctx.tickets.list().find(item => ticketBranch(item, mr.source_branch))
-    if (!ticket || ticket.ended?.by === 'human') continue
+    const ticket = ticketOf(ctx, mr.source_branch)
+    if (!ticket) continue
     const thread = mergeRequestThread(project, mr.iid)
+    // A person stopped the ticket: its merge request is no longer tracked, so polling can pause.
+    if (ticket.ended?.by === 'human') { untrack(ctx, thread); continue }
     const ref = { source: SOURCE, id: thread }
     const threadKey = `${SOURCE}:${thread}`
     if (mr.state === 'opened' && !(liveTicket(ticket) ? ticket.follows?.some(item => item.thread === threadKey && !item.closed) : ctx.threads.get(threadKey)?.subscriptions.includes(ticket.id))) {
@@ -107,12 +144,12 @@ export async function pollProject(ctx: SourceContext, gitlab: GitlabAccount, pro
     }
     ctx.threads.describe(threadKey, { label: `${project}!${mr.iid} ${mr.title ?? ''}`.trim(), url: mr.web_url })
     let firstSeen = ctx.state.get(SEEN(thread))
-    if (!firstSeen) { firstSeen = new Date().toISOString(); ctx.state.set(SEEN(thread), firstSeen) }
+    if (!firstSeen) { firstSeen = first ? new Date().toISOString() : since; ctx.state.set(SEEN(thread), firstSeen) }
     if (ctx.threads.get(threadKey)?.subscriptions.includes(ticket.id)) {
-      const discussions = await json(ctx, z.array(DiscussionSchema), `projects/${encode(project)}/merge_requests/${mr.iid}/discussions?per_page=100`, signal)
+      const discussions = await list(ctx, DiscussionSchema, `projects/${encode(project)}/merge_requests/${mr.iid}/discussions?sort=asc`, signal)
       const now = Date.now()
       for (const discussion of discussions) for (const note of discussion.notes) {
-        if (note.system || (note.updated_at ?? note.created_at) <= firstSeen) continue
+        if (note.system || !isAfter(note.updated_at ?? note.created_at, firstSeen)) continue
         const current = ctx.tickets.get(ticket.id) ?? ticket
         const human = !note.author.bot && !ownReply(current, note, gitlab.login, now)
         if (await ctx.receive(noteTrigger(project, mr, discussion.id, note, human)) === 'stored') passed += 1
@@ -158,22 +195,25 @@ export function healthTrigger(project: string, mr: MergeRequestDetail, problems:
 /**
  * Lists the agent's open merge requests in every project, at most every `HEALTH_EVERY_MS`, and hands a new problem state of
  * each one on a ticket's branch to that ticket. It lists them afresh rather than relying on the poll, which only sees merge
- * requests updated since the last one, while a merge request starts to conflict without being updated.
+ * requests updated since the last one, while a merge request starts to conflict without being updated. A complete sweep
+ * also sets the tracked open merge requests to those it found, so one closed or stopped unseen does not keep polling going.
  * @returns how many merge requests it handed over.
  */
 export async function checkMergeRequests(ctx: SourceContext, gitlab: GitlabAccount, signal?: AbortSignal, now = Date.now()): Promise<number> {
   const last = ctx.state.get(CHECKED)
   if (last && now - Date.parse(last) < HEALTH_EVERY_MS) return 0
   let handed = 0
+  const tracked: string[] = []
   for (const { path: project } of gitlab.repositories) {
     if (signal?.aborted) break
-    const open = await json(ctx, z.array(MergeRequestSchema), `projects/${encode(project)}/merge_requests?author_username=${encodeURIComponent(gitlab.login)}` +
-      '&state=opened&per_page=100', signal)
+    const open = await list(ctx, MergeRequestSchema, `projects/${encode(project)}/merge_requests?author_username=${encodeURIComponent(gitlab.login)}` +
+      '&state=opened', signal)
     for (const item of open) {
       if (signal?.aborted) break
-      const ticket = ctx.tickets.list().find(entry => ticketBranch(entry, item.source_branch))
+      const ticket = ticketOf(ctx, item.source_branch)
       if (!ticket || ticket.ended?.by === 'human') continue
       const thread = mergeRequestThread(project, item.iid)
+      tracked.push(thread)
       const ref = { source: SOURCE, id: thread }
       if (!ctx.threads.get(`${SOURCE}:${thread}`)?.subscriptions.includes(ticket.id)) ctx.tickets.bindThread(ticket.id, ref, true)
       const mr = await json(ctx, MergeRequestDetailSchema, `projects/${encode(project)}/merge_requests/${item.iid}?with_merge_status_recheck=true`, signal)
@@ -186,7 +226,7 @@ export async function checkMergeRequests(ctx: SourceContext, gitlab: GitlabAccou
       handed += 1
     }
   }
-  if (!signal?.aborted) ctx.state.set(CHECKED, new Date(now).toISOString())
+  if (!signal?.aborted) { ctx.state.set(CHECKED, new Date(now).toISOString()); ctx.state.set(OPEN, tracked) }
   return handed
 }
 
@@ -194,7 +234,7 @@ export async function checkMergeRequests(ctx: SourceContext, gitlab: GitlabAccou
 export async function pollMergeRequests(ctx: SourceContext, gitlab: GitlabAccount, since: string | undefined, signal?: AbortSignal): Promise<string> {
   const from = since ?? new Date(Date.now() - FIRST_LOOKBACK_MS).toISOString()
   let passed = 0
-  for (const { path } of gitlab.repositories) passed += await pollProject(ctx, gitlab, path, from, signal)
+  for (const { path } of gitlab.repositories) passed += await pollProject(ctx, gitlab, path, from, signal, since === undefined)
   const handed = await checkMergeRequests(ctx, gitlab, signal)
   return `${gitlab.repositories.length} projects polled; ${passed} new notes` + (handed ? `; ${handed} merge requests handed back with problems` : '')
 }
