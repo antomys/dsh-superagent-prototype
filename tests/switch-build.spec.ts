@@ -40,7 +40,9 @@ sha=$(git rev-parse --short HEAD); echo "pnpm $* at $sha" >> '${root}/calls.log'
 [ "$1" = build ] || exit 0
 rm -rf lib; mkdir lib; [ -f build-fails ] && exit 1
 echo "$sha" > lib/built.txt\n`, { mode: 0o755 })
-  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nnode_modules\nrestart-fails\ninstall-fails\n')
+  // cp fails copying the saved build back while `cp-fails` exists.
+  writeFileSync(join(root, 'bin', 'cp'), `#!/bin/sh\ncase "$*" in *"lib.saved lib") [ -f '${root}/cp-fails' ] && exit 1;; esac\nexec /bin/cp "$@"\n`, { mode: 0o755 })
+  writeFileSync(join(root, '.gitignore'), '.artifacts\ncalls.log\nbin\nlib\nnode_modules\nrestart-fails\ninstall-fails\ncp-fails\n')
   git('init', '-q', '-b', 'main')
 })
 afterEach(() => { rmSync(root, { recursive: true, force: true }) })
@@ -130,7 +132,14 @@ it('puts back the checkout, lib and dependencies after a failed build, and repor
   // No build on the wrong dependencies: the original artifact is back.
   expect(calls().filter(line => line.startsWith('pnpm build'))).toEqual([])
   expect([git('rev-parse', 'HEAD'), built()]).toEqual([a, 'the running artifact'])
-  rmSync(join(root, 'install-fails'))
+  // When copying it back fails too, lib/ is reported incomplete and the copy is kept, also through a retry.
+  writeFileSync(join(root, 'cp-fails'), '')
+  expect(() => launcher('main')).toThrow(/lib\/ is INCOMPLETE/)
+  rmSync(join(root, 'cp-fails')); rmSync(join(root, 'install-fails'))
+  expect(() => launcher('main')).toThrow(/an earlier recovery could not put back lib\//)
+  const saved = join(root, '.artifacts', 'control', 'profiles', 'superagent', 'lib.saved')
+  expect(readFileSync(join(saved, 'built.txt'), 'utf8')).toBe('the running artifact\n')
+  execFileSync('/bin/cp', ['-a', saved, join(root, 'lib')]); rmSync(join(root, '.artifacts', 'control', 'profiles', 'superagent', 'restore-incomplete'))
   git('checkout', '-q', 'main'); git('rm', '-q', 'build-fails')
   const c = commit('c', { 'src.txt': 'c' })
   git('checkout', '-q', a)
