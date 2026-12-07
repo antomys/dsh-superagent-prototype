@@ -44,7 +44,9 @@ export interface SessionsHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
+/** What a worker and its subagents work under: the ticket, and the MCP servers whose tools they may use, as read when the worker started. */
+interface WorkScope { ticketId: string; servers: string[] }
+interface SessionBinding { disposers: (() => void)[]; scope?: Context; work?: WorkScope; skills?: { revision: number; dispose: () => void }; subagent?: true }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
@@ -319,7 +321,8 @@ export class Sessions {
           ?? scheduleModel(execution, scheduleDefaultModel(), this.scheduleAcceptsModel(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
-      binding.disposers.push(...this.workOnly(agent, ticket!.id))
+      binding.work = { ticketId: ticket!.id, servers: workerMcpServers() }
+      binding.disposers.push(...this.workOnly(agent, binding.work))
     }
   }
   /** Whether the main Session's `schedule_create` has a `model` parameter, which a DSH with schedule models adds. */
@@ -347,13 +350,30 @@ export class Sessions {
    * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */
-  private workOnly(agent: Agent, ticketId: string): (() => void)[] {
+  private workOnly(agent: Agent, { ticketId, servers }: WorkScope): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const servers = workerMcpServers().map(server => `mcp__${server}__`)
-    const mcp = servers.length ? agent.ctx.tools.schemas(parent).map(tool => tool.name).filter(name => servers.some(prefix => name.startsWith(prefix))) : []
-    const allow = [...WORK_TOOLS, ...mcp].filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
+    const prefixes = servers.map(server => `mcp__${server}__`)
+    // The remainder after the prefix has no `__`, so a server named like `<listed>__x` is not taken for the listed one.
+    const names = () => {
+      const mcp = prefixes.length ? agent.ctx.tools.schemas(parent).map(tool => tool.name)
+        .filter(name => prefixes.some(prefix => name.startsWith(prefix) && !name.slice(prefix.length).includes('__'))) : []
+      return [...WORK_TOOLS, ...mcp].filter(name => agent.ctx.tools.get(name, parent))
+    }
+    let allow = names()
+    let lift = agent.ctx.tools.restrict({ allow })
+    let busy = false
+    // A server may connect after the worker started: renew the restriction when the registry changes (lifting it changes it too).
+    const renew = () => {
+      if (busy) return
+      busy = true
+      try {
+        const next = names()
+        if (next.join() !== allow.join()) { lift(); lift = agent.ctx.tools.restrict({ allow: next }); allow = next }
+      } finally { busy = false }
+    }
+    const stop = prefixes.length ? agent.ctx.on('tools/change', renew) : () => {}
+    return [() => { stop(); lift() }, agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       const jira = store.settings().sources.jira?.config as { cloudId?: string; site?: string } | undefined
@@ -361,19 +381,27 @@ export class Sessions {
     })]
   }
   /**
-   * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
-   * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is left as
-   * it is.
+   * A subagent of an Executor Session, or of one of its subagents, at any depth, which runs under DSH's `standard` preset with
+   * the worker's permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is
+   * left as it is.
    */
   private limitSubagent(agent: Agent): void {
-    let parent = agent.session.header.parentSession
-    // Up the subagents' parents to the worker, which are loaded while their subagents run.
-    for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
-      parent = this.ctx.agents.get(parent)?.session.header.parentSession
+    const work = this.workOf(agent.session.header.parentSession)
+    if (!work || !this.host.store.tickets.get(work.ticketId)) return
+    this.bindings.set(agent, { disposers: this.workOnly(agent, work), work, subagent: true })
+  }
+  /** The work scope of a worker or of a subagent in it, found up the parents, which are loaded while their subagents run. */
+  private workOf(session: SessionId | undefined): WorkScope | undefined {
+    const seen = new Set<SessionId>()
+    while (session !== undefined && !seen.has(session)) {
+      seen.add(session)
+      const agent = this.ctx.agents.get(session)
+      const bound = agent && this.bindings.get(agent)?.work
+      if (bound) return bound
+      const ticketId = ticketOfSession(session)
+      if (ticketId !== undefined) return { ticketId, servers: workerMcpServers() }
+      session = agent?.session.header.parentSession
     }
-    const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
-    if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {

@@ -47,6 +47,7 @@ let sections: Map<string, Section>
 type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
 let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
+let lateTools: string[]
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
 async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
@@ -158,15 +159,17 @@ beforeEach(async () => {
   sections = new Map()
   guards = new Map()
   restricts = new Map()
+  lateTools = []
   deliveries = vi.fn()
   controller = {
     create: vi.fn(async ({ sessionId, agentPreset }) => {
       if (agents.has(sessionId)) return { sessionId }
       const agentCtx = new Context()
       const preset = {}
-      const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
+      const base = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
-        'mcp__playwright__browser_navigate', 'mcp__playwright-sbg2__browser_click', 'mcp__playwright-x__other', 'mcp__other__tool']
+        'mcp__playwright__browser_navigate', 'mcp__playwright-sbg2__browser_click', 'mcp__playwright-x__other', 'mcp__other__tool', 'mcp__playwright__admin__click']
+      const inheritedNow = () => [...base, ...lateTools]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -174,12 +177,13 @@ beforeEach(async () => {
         // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
         get: (name: string, scope?: object) => {
           const own = scope === agents.get(sessionId)
-          return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
+          return (scope === preset || own) && inheritedNow().includes(name) || own && name === 'subagent' ? { name } : undefined
         },
-        schemas: (scope?: object) => scope === preset ? inherited.map(name => ({ name })) : [],
+        schemas: (scope?: object) => scope === preset ? inheritedNow().map(name => ({ name })) : [],
         restrict: vi.fn((rule: { allow: string[] }) => {
-          if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
-          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
+          if (rule.allow.some(name => !inheritedNow().includes(name))) throw new Error('Restriction names a non-inherited tool')
+          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule])
+          return () => { restricts.set(sessionId, restricts.get(sessionId)!.filter(item => item !== rule)) }
         }),
         guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
@@ -1590,6 +1594,39 @@ describe('browser MCP tools for workers', () => {
     await subagentOf('child-1', sessionId)
     expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...BROWSER] }])
     expect(restricts.get('child-1')).toEqual([{ allow: [...BASE, ...BROWSER] }])
+  })
+  it('does not admit a server whose name extends a configured one', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, 'mcp__playwright__browser_navigate'] }])
+  })
+  it('ignores a configured server name with a double underscore', async () => {
+    browserConfig('{"servers":["playwright__admin"]}')
+    const { sessionId } = await acceptedTicket()
+    expect(restricts.get(sessionId)).toEqual([{ allow: BASE }])
+  })
+  it('restricts a descendant of any depth, with the worker\'s guard', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { ticket, sessionId } = await acceptedTicket()
+    let parent = sessionId
+    for (let depth = 1; depth <= 12; depth++) { await subagentOf(`deep-${depth}`, parent); parent = `deep-${depth}` }
+    expect(restricts.get('deep-12')).toEqual([{ allow: [...BASE, 'mcp__playwright__browser_navigate'] }])
+    runtime.engine.stopTicket(ticket.id)
+    expect(guards.get('deep-12')!({ name: 'read', arguments: {} })).toBe('Ticket ended; new work needs a new authorized ticket')
+  })
+  it('grants a tool of a configured server that connects after the worker started', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    lateTools.push('mcp__playwright__late_tool', 'mcp__other__late')
+    ;((agents.get(sessionId) as unknown as { ctx: unknown }).ctx as unknown as { emit(name: string): void }).emit('tools/change')
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, 'mcp__playwright__browser_navigate', 'mcp__playwright__late_tool'] }])
+  })
+  it('gives later children the servers the worker started with, not a server added to the file since', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    browserConfig('{"servers":["playwright","playwright-sbg2"]}')
+    await subagentOf('child-1', sessionId)
+    expect(restricts.get('child-1')).toEqual([{ allow: [...BASE, 'mcp__playwright__browser_navigate'] }])
   })
   it('keeps the main Session\'s tools unchanged', async () => {
     browserConfig('{"servers":["playwright"]}')
