@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
-  waitsForPerson } from '../src/core/index.ts'
+  tracksInputRead, waitsForPerson } from '../src/core/index.ts'
 import type { Assessor, Assignment, Candidate, EngineOptions, Executor, OutboundMessage, Outcome, Policy, Ticket, Trigger } from '../src/core/index.ts'
 
 const member = { source: 'chat', id: 'alice' }
@@ -57,9 +57,9 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }:
     }
   }
   const pump = () => { engine.evaluateDue(); settle() }
-  /** Simulate the worker's Session taking the delivered Trigger Inputs it has not yet read into a step. */
+  /** Simulate the worker's Session taking delivered tracked Inputs into a step. */
   const read = (ticketId: string) => engine.inputsRead(ticketId, repo.tickets.get(ticketId)!.inputs.flatMap(input =>
-    input.kind === 'trigger' && input.readAt === null ? [input.id] : []))
+    tracksInputRead(input) && input.readAt === null ? [input.id] : []))
   const decide = (candidate: Candidate, outcome: Outcome) => engine.decide(candidate.triggers[0]!.id, { ...outcome, evalId: candidate.evalId })
   return { repo, engine, outbox, withdrawn, requests, assessor, executor, delivered, settle, pump, read, decide,
     setVersion: (value: string) => { version = value }, setPaused: (value: boolean) => { paused = value }, tick: (seconds: number) => { clock += seconds } }
@@ -563,7 +563,7 @@ describe('follow-up owners', () => {
       expect([h.repo.tickets.get(ticketId)!.ended?.outcome, h.repo.threads.get('chat:t1')!.pending]).toEqual(taken ? [undefined, []]
         : ['merged', ['2']])
       // The worker's ready report ends it as the pull request did.
-      if (taken) h.engine.report(ticketId, { state: 'ready', summary: 'Done' })
+      if (taken) { h.settle(); h.read(ticketId); h.engine.report(ticketId, { state: 'ready', summary: 'Done' }) }
       expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
     }
   })
@@ -813,6 +813,7 @@ describe('worker reports', () => {
       if (closed) {
         h.engine.threadClosed({ source: 'gh', id: 'pr-9' }, 'closed', '2026-09-22T00:00:00Z')
         h.engine.threadClosed({ source: 'gh', id: 'pr-10' }, 'merged', '2026-09-22T00:00:01Z')
+        if (state === 'ready') { h.settle(); h.read(ticketId) }
       }
       h.engine.report(ticketId, { state, summary: 'done' })
       return h.repo.tickets.get(ticketId)!
@@ -1388,6 +1389,7 @@ describe('verified PR merges', () => {
     expect(h.delivered).toEqual([[ticketId, ticket.inputs[0]!.id]])
     expect(h.repo.threads.get('gh:pr-9')?.subscriptions).toEqual([ticketId])
     h.tick(1)
+    h.read(ticketId)
     h.engine.report(ticketId, { state: 'ready', summary: 'Post-merge checks passed' })
     expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged', at: '2026-09-23T00:00:02.000Z' })
   })
@@ -1421,6 +1423,7 @@ describe('verified PR merges', () => {
       expect.objectContaining({ text: expect.stringMatching(/pr-9.*merged/) }),
     ])
     expect(h.delivered).toEqual(ticket.inputs.map(input => [ticketId, input.id]))
+    h.read(ticketId)
     h.engine.report(ticketId, { state: 'ready', summary: 'Both merges verified' })
     expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
   })

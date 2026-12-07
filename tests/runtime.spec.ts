@@ -22,7 +22,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { UserError, isMergeInput, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
@@ -1457,6 +1457,9 @@ it('keeps post-merge work open when the host restarts between two PR merges', as
   expect(next.store.threads.get('github:42')?.subscriptions).toEqual([ticket.id])
   const id = key('pr-terminal', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged')
   expect(next.store.replyStatus(id)).toBeUndefined()
+  const merges = next.store.tickets.get(ticket.id)!.inputs.filter(isMergeInput)
+  expect(merges.map(input => input.readAt)).toEqual([null, null])
+  next.engine.inputsRead(ticket.id, merges.map(input => input.id))
   await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Recovered and verified' })
   expect(next.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
   expect(next.store.replyStatus(id)).toBeDefined()

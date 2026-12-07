@@ -452,6 +452,9 @@ describe('github source', () => {
     ] })
     expect(h.store.tickets.get('t3')!.ended).toBeUndefined()
     expect(h.executor.stop).not.toHaveBeenCalled()
+    const inputs = h.store.tickets.get('t3')!.undelivered
+    h.engine.inputsDelivered('t3', 'a1', inputs)
+    h.engine.inputsRead('t3', inputs)
     h.engine.report('t3', { state: 'ready', summary: 'Both PRs verified' })
     expect(h.store.tickets.get('t3')).toMatchObject({ ended: { outcome: 'merged' } })
     // A PR's end is kept on the tickets that follow it, so binding and closing write no key-value record.

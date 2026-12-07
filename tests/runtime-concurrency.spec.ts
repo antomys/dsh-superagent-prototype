@@ -432,6 +432,7 @@ describe('a worker whose work runs in the background', () => {
     h.runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
     expect(ticket().ended).toBeUndefined()
     expect(h.jobs.service.kill).not.toHaveBeenCalled()
+    await h.runtime.idle(); h.step(one.sessionId); await h.runtime.idle()
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Deployed and tested' })
     expect(ticket().ended).toMatchObject({ outcome: 'merged' })
   })
@@ -743,6 +744,26 @@ describe('what a worker read', () => {
     await h.runtime.idle(); await later()
     expect(sent()).toBe(2)
   })
+  it.each([false, true])('requires a new ready report after the worker reads the second merge (already in inbox: %s)', async delivered => {
+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
+    const first = { source: 'github', id: '6' }, second = { source: 'github', id: '7' }
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    h.runtime.engine.bindThread(one.ticket.id, first, true)
+    h.runtime.engine.bindThread(one.ticket.id, second, true)
+    h.runtime.engine.threadClosed(first, 'merged', new Date().toISOString())
+    await h.runtime.idle(); h.step(one.sessionId); await h.runtime.idle()
+
+    h.runtime.engine.threadClosed(second, 'merged', new Date().toISOString())
+    if (delivered) await h.runtime.idle()
+    expect(await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'First merge verified' }))
+      .toMatchObject({ notification: 'internal_only', note: expect.stringContaining('report again') })
+    expect(ticket().ended).toBeUndefined()
+    await h.runtime.idle(); h.step(one.sessionId); await h.runtime.idle()
+    expect(ticket().ended).toBeUndefined()
+    expect(latestAssignment(ticket())?.report?.state).toBe('progress')
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Both merges verified' })
+    expect(ticket().ended).toMatchObject({ outcome: 'merged' })
+  })
   it.each([['blocked', 'follow-up'], ['failed', 'retry'], ['blocked', 'direct request']] as const)
   ('holds a merge without waking a %s worker, then delivers it after %s', async (state, resumedBy) => {
     const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
@@ -854,6 +875,36 @@ describe('what a worker read', () => {
     expect(copies()).toHaveLength(2)
     expect(copies()[1]![0].id).toBe(copies()[0]![0].id)
   })
+  it('does not wake a blocked worker if only a merge receipt arrived after its report', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
+    const pr = { source: 'github', id: '7' }
+    const agent = h.agents.get(one.sessionId)!
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    const copies = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('github:7 was merged'))
+    const flush = deferred()
+    h.runtime.engine.bindThread(one.ticket.id, pr, true)
+    vi.spyOn(h.ctx.sessionPersistence, 'flush').mockImplementationOnce(() => flush.promise)
+    h.runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
+    try {
+      await vi.waitFor(() => expect(copies()).toHaveLength(1))
+      expect(ticket().undelivered).toHaveLength(1)
+      h.runtime.engine.report(one.ticket.id, { state: 'blocked', summary: 'Waiting on a person' })
+      await later()
+    } finally { flush.resolve() }
+    await h.runtime.idle()
+    expect(ticket().undelivered).toEqual([])
+
+    agent.inbox.remove(copies()[0]![0].id)
+    h.runtime.executor.resume(); await h.runtime.idle()
+    expect(agent.status).toBe('idle')
+    expect(ticket().assignments).toHaveLength(1)
+    expect(ticket().undelivered).toHaveLength(1)
+    expect(copies()).toHaveLength(1)
+    h.runtime.receive(feishu('2', 'Continue', { mentions: [], root_id: 'om_1' }))
+    await h.runtime.idle()
+    expect(copies()).toHaveLength(2)
+    expect(copies()[1]![0].id).toBe(copies()[0]![0].id)
+  })
   it('counts a message that woke a ticket as read by a later dropped report once a step of its worker took it', async () => {
     const { one, thanks } = await completed()
     // The resumed Assignment's message wakes the worker; its next step takes the note that it resumed and the message.
@@ -890,10 +941,14 @@ describe('what a worker read', () => {
     h.runtime.receive(thanks); await h.runtime.idle()
     idle(one.sessionId)
     await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    // The old turn left the thanks unread. A new turn can read the merge without it.
+    const thanksMessage = h.deliveries.mock.calls.find(([call]) => call.sessionId === one.sessionId && call.text.includes('谢谢'))![0]
+    h.agents.get(one.sessionId)!.inbox.remove(thanksMessage.id)
     await later()
     h.runtime.engine.threadClosed({ source: 'github', id: '7' }, outcome, new Date().toISOString())
     if (outcome === 'merged') {
       expect(ticket().ended).toBeUndefined()
+      await h.runtime.idle(); h.step(one.sessionId); await h.runtime.idle()
       await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'Merge verified' })
     }
     await h.runtime.pump(); await h.runtime.idle()
