@@ -145,6 +145,10 @@ function forget(ctx: SourceContext, thread: string): void {
   ctx.state.set(OCCURRENCE(thread), undefined)
   setUnread(ctx, thread, undefined)
 }
+/** Records a failed read of a merge request's approvals or state, unless the Source is shutting down. */
+function noteUnread(ctx: SourceContext, thread: string, error: unknown, signal?: AbortSignal): void {
+  if (!signal?.aborted) setUnread(ctx, thread, String(error).split('\n')[0]!.slice(0, 200))
+}
 function setUnread(ctx: SourceContext, thread: string, reason: string | undefined): void {
   const { [thread]: previous, ...rest } = ctx.state.get(UNREAD) ?? {}
   if (reason !== undefined) ctx.state.set(UNREAD, { ...rest, [thread]: { reason, count: (previous?.count ?? 0) + 1 } })
@@ -171,7 +175,7 @@ async function wakeOnApprovals(ctx: SourceContext, gitlab: GitlabAccount, projec
   const before = ctx.state.get(OCCURRENCE(thread)) ?? {}
   const occurrence: Record<string, { n: number; here: boolean }> = {}
   let state: string | null | undefined, failure: unknown
-  const unread = (error: unknown) => { if (!signal?.aborted) setUnread(ctx, thread, String(error).split('\n')[0]!.slice(0, 200)) }
+  const unread = (error: unknown) => noteUnread(ctx, thread, error, signal)
   try {
     const approvals = await json(ctx, ApprovalsSchema, `projects/${encode(project)}/merge_requests/${mr.iid}/approvals`, signal)
     state = approvals.state
@@ -230,7 +234,8 @@ export async function pollProject(ctx: SourceContext, gitlab: GitlabAccount, pro
     // A person stopped the ticket: its merge request is no longer tracked, so polling can pause.
     // Another ticket bound to its Thread may still be woken by an approval.
     if (ticket.ended?.by === 'human') {
-      if (!wakeable(ctx, thread)) untrack(ctx, thread)
+      if (mr.state === 'opened' && wakeable(ctx, thread)) ctx.state.set(OPEN, [...new Set([...ctx.state.get(OPEN) ?? [], thread])])
+      else untrack(ctx, thread)
       await wakeOnApprovals(ctx, gitlab, project, mr, signal)
       continue
     }
@@ -306,9 +311,10 @@ async function unlisted(ctx: SourceContext, gitlab: GitlabAccount, tracked: stri
     if (tracked.includes(thread)) continue
     const at = thread.lastIndexOf('!'), project = thread.slice(0, at)
     if (!gitlab.repositories.some(item => item.path === project) || !wakeable(ctx, thread)) { forget(ctx, thread); continue }
+    let read: unknown
     const mr = await json(ctx, MergeRequestDetailSchema, `projects/${encode(project)}/merge_requests/${thread.slice(at + 1)}`, signal)
-      .catch((error: unknown) => error instanceof CliError && error.code === 404 ? null : undefined)
-    if (mr === undefined) { kept.push(thread); continue }
+      .catch((error: unknown) => { read = error; return error instanceof CliError && error.code === 404 ? null : undefined })
+    if (mr === undefined) { noteUnread(ctx, thread, read, signal); kept.push(thread); continue }
     if (!mr || mr.state !== 'opened') { forget(ctx, thread); continue }
     kept.push(thread)
     await wakeOnApprovals(ctx, gitlab, project, mr, signal)
@@ -354,8 +360,9 @@ export async function checkMergeRequests(ctx: SourceContext, gitlab: GitlabAccou
     }
   }
   if (!signal?.aborted) {
-    ctx.state.set(CHECKED, new Date(now).toISOString())
-    ctx.state.set(OPEN, [...new Set([...tracked, ...await unlisted(ctx, gitlab, tracked, signal)])])
+    const kept = await unlisted(ctx, gitlab, tracked, signal)
+    // Noted as done only once the lookups finished, so an abort in them repeats the sweep after a restart.
+    if (!signal?.aborted) { ctx.state.set(CHECKED, new Date(now).toISOString()); ctx.state.set(OPEN, [...new Set([...tracked, ...kept])]) }
   }
   return handed
 }

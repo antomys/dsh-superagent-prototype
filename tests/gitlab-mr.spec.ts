@@ -478,6 +478,18 @@ describe('GitLab merge request tracking', () => {
       expect(restarted.received).toEqual([])
       expect([...h.state.keys()].some(item => item.startsWith('gitlab-mr-approved:'))).toBe(false)
     })
+    it('watches a merge request whose branch ticket a person stopped while another bound ticket can be woken, and stops once it is no longer open', async () => {
+      const h = fake([ticket('t1', 'wait-units-abc', { ended: { by: 'human', reason: 'stop', at: past } } as never), ticket('t2', 'other-def', { ended: { by: 'executor' } } as never)])
+      h.set([mr(5, 'PROJ-1-wait-units-abc')])
+      h.subscribe(thread, 't1', 't2')
+      await pollProject(h.ctx, gitlab, 'dev/example-service', past)
+      expect(h.state.get('gitlab-mr-open')).toEqual(['dev/example-service!5'])
+      expect(tracking(h.ctx)).toBe(true)
+      h.set([mr(5, 'PROJ-1-wait-units-abc', 'merged', { merged_at: past })])
+      await pollProject(h.ctx, gitlab, 'dev/example-service', past)
+      expect(h.state.get('gitlab-mr-open')).toEqual([])
+      expect(tracking(h.ctx)).toBe(false)
+    })
     describe('a sweep', () => {
       const open = (h: ReturnType<typeof fake>) => h.state.get('gitlab-mr-open') as string[]
       const after = (n: number) => Date.now() + n * HEALTH_EVERY_MS
@@ -522,6 +534,27 @@ describe('GitLab merge request tracking', () => {
         h.set([])
         await checkMergeRequests(h.ctx, gitlab, undefined, after(1))
         expect(open(h)).toEqual(['dev/example-service!3'])
+        // The read that failed is reported, not dropped.
+        expect(approvalProblems(h.ctx)).toEqual([expect.stringContaining('dev/example-service!3: ')])
+        expect(approvalProblems(h.ctx)[0]).toContain('502 Bad Gateway')
+      })
+      it('does not note the sweep as done when it was aborted while looking up unlisted merge requests', async () => {
+        const h = fake([ticket('t1', 'done-abc', { ended: { by: 'executor' } } as never)])
+        const watched = ['dev/example-service!2', 'dev/example-service!3']
+        h.state.set('gitlab-mr-open', watched)
+        h.subscribe('gitlab:dev/example-service!2', 't1')
+        h.subscribe('gitlab:dev/example-service!3', 't1')
+        const controller = new AbortController()
+        const read = h.ctx.commands.withSignal
+        h.ctx.commands.withSignal = () => ({ glab: async (args: string[]) => {
+          if (args.at(-1)!.endsWith('merge_requests/2')) controller.abort()
+          return args.at(-1)!.endsWith('merge_requests/2') || args.at(-1)!.endsWith('merge_requests/3')
+            ? JSON.stringify({ iid: 2, state: 'opened', web_url: 'x' }) : read().glab(args)
+        } }) as never
+        h.set([])
+        await checkMergeRequests(h.ctx, gitlab, controller.signal, after(1))
+        expect(h.state.has('gitlab-mr-health-at')).toBe(false)
+        expect(open(h)).toEqual(watched)
       })
     })
   })
