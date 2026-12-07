@@ -44,6 +44,44 @@ export function foreignIssue(ticket: Pick<Ticket, 'channels' | 'follows'>, { nam
   return undefined
 }
 
+const ADD_COMMENT = ATLASSIAN + 'addCommentToJiraIssue'
+interface ToolOutcome {
+  isError?: boolean
+  content?: readonly { type?: string; text?: string }[]
+  /** The tool's full value; for an MCP tool its `content` and `structuredContent`, which the text shown to the model may cut short. */
+  value?: unknown
+}
+const idIn = (text: string): string | undefined => {
+  const start = text.indexOf('{')
+  if (start === -1) return undefined
+  try {
+    const id = (JSON.parse(text.slice(start)) as { id?: unknown }).id
+    return idOf(id)
+  } catch { return undefined }
+}
+const idOf = (id: unknown): string | undefined => (typeof id === 'string' && id !== '') || typeof id === 'number' ? String(id) : undefined
+/** The first ID found in a text block of `content`, each block read on its own; `content` of any other shape names none. */
+const idInContent = (content: unknown): string | undefined => {
+  if (!Array.isArray(content)) return undefined
+  for (const block of content as { type?: string; text?: unknown }[]) {
+    const id = block?.type === 'text' && typeof block.text === 'string' ? idIn(block.text) : undefined
+    if (id) return id
+  }
+  return undefined
+}
+
+/**
+ * The ID of the Jira comment a successful `addCommentToJiraIssue` call created, read from the tool's full value, else from
+ * the text shown to the model; `undefined` for any other call, a failed one, an edit of an existing comment (which does not
+ * make it the worker's), or an answer without an ID.
+ */
+export function postedComment({ name, arguments: input }: ToolCall, result: ToolOutcome): string | undefined {
+  const edited = (input as { commentId?: unknown } | null)?.commentId
+  if (name !== ADD_COMMENT || result.isError || edited != null && edited !== '') return undefined
+  const value = result.value as { content?: unknown; structuredContent?: { id?: unknown } | null } | null | undefined
+  return idOf(value?.structuredContent?.id) ?? idInContent(value?.content) ?? idInContent(result.content)
+}
+
 const ScheduledTasksSchema = z.object({
   defaultModel: z.object({ provider: z.string().min(1), model: z.string().min(1), reasoningEffort: z.string().min(1).optional() }).strict(),
 }).strict()

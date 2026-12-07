@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { foreignIssue, scheduleModel, scheduleDefaultModel, ticketIssues } from '../src/app/guards.ts'
+import { foreignIssue, postedComment, scheduleModel, scheduleDefaultModel, ticketIssues } from '../src/app/guards.ts'
 
 const ticket = { channels: [{ source: 'jira', thread: 'jira:ABC-1', address: { key: 'ABC-1' } }, { source: 'gitlab', thread: 'gitlab:x', address: { key: 'x' } }],
   follows: [{ thread: 'jira:DEF-2', own: false }] }
@@ -78,5 +78,49 @@ describe('scheduleModel', () => {
     expect(scheduleDefaultModel(file)).toEqual({ provider: 'p', model: 'm' })
     writeFileSync(file, '{ nope')
     expect(scheduleDefaultModel(file)).toBeUndefined()
+  })
+})
+
+describe('postedComment', () => {
+  const text = (value: string, isError = false) => ({ isError, content: [{ type: 'text', text: value }] })
+  it('names the Jira comment a successful addCommentToJiraIssue call posted, from the JSON in its answer', () => {
+    expect(postedComment(comment('ABC-1'), text('{"id":"10042","author":{"accountId":"a"}}'))).toBe('10042')
+    expect(postedComment(comment('ABC-1'), text('Comment added:\n{"id":10043}'))).toBe('10043')
+  })
+  it('reads the full MCP value when the text shown to the model was cut short', () => {
+    const full = '{"id":"10044","body":"' + 'x'.repeat(60_000) + '"}'
+    const shown = full.slice(0, 48_000) + '\n… (truncated)'
+    const result = { isError: false, content: [{ type: 'text', text: shown }], value: { content: [{ type: 'text', text: full }] } }
+    expect(postedComment(comment('ABC-1'), result)).toBe('10044')
+    expect(postedComment(comment('ABC-1'), { isError: false, content: [], value: { content: [], structuredContent: { id: '10045' } } })).toBe('10045')
+  })
+  it('names nothing for another tool, a failed call or an answer without an id', () => {
+    expect(postedComment(move('ABC-1'), text('{"id":"1"}'))).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), text('{"id":"1"}', true))).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), text('posted'))).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), text('{"ok":true}'))).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), { isError: false, content: [] })).toBeUndefined()
+  })
+  it('names nothing for an edit of an existing comment, which does not make it the worker\'s', () => {
+    const edit = { name: 'mcp__atlassian__addCommentToJiraIssue', arguments: { cloudId: SITE, issueIdOrKey: 'ABC-1', commentBody: 'hi', commentId: '10042' } }
+    expect(postedComment(edit, text('{"id":"10042"}'))).toBeUndefined()
+  })
+  it('reads the id from whichever text block holds the JSON, whatever the other blocks say', () => {
+    const blocks = (...texts: string[]) => ({ isError: false, content: texts.map(text => ({ type: 'text', text })) })
+    expect(postedComment(comment('ABC-1'), blocks('{"id":"1"}', 'Done.'))).toBe('1')
+    expect(postedComment(comment('ABC-1'), blocks('Added {to ABC-1}', '{"id":"2"}'))).toBe('2')
+  })
+  it('treats only a non-empty commentId as an edit', () => {
+    const call = (commentId: unknown) => ({ name: 'mcp__atlassian__addCommentToJiraIssue', arguments: { cloudId: SITE, issueIdOrKey: 'ABC-1', commentBody: 'hi', commentId } })
+    expect(postedComment(call(''), text('{"id":"3"}'))).toBe('3')
+    expect(postedComment(call(null), text('{"id":"4"}'))).toBe('4')
+    expect(postedComment(call('9'), text('{"id":"9"}'))).toBeUndefined()
+  })
+  it('falls back past an empty structured id and never throws on an odd value', () => {
+    const value = (v: unknown) => ({ isError: false, content: [{ type: 'text', text: '{"id":"5"}' }], value: v })
+    expect(postedComment(comment('ABC-1'), value({ content: [], structuredContent: { id: '' } }))).toBe('5')
+    expect(postedComment(comment('ABC-1'), value({ content: 'oops', structuredContent: 7 }))).toBe('5')
+    expect(postedComment(comment('ABC-1'), { isError: false, content: 'oops' as never, value: 'text' })).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), value(null))).toBe('5')
   })
 })

@@ -41,6 +41,12 @@ export const KV = {
   /** Per-Source resolved display names mapping a named ID (such as a Feishu chat ID) to its display name. */
   sources: { labels: family<Record<string, string>, [source: string]>('source-labels:') },
   /**
+   * Jira Source: the Jira comment each message the plugin posted became, by message ID; and the comments a worker posted, by
+   * Jira site (compared without case, scheme or trailing slash, as the worker guard does) and comment ID. Neither is a person's.
+   */
+  jira: { sent: family<string, [message: string]>('jira-sent:'),
+    worker: family<true, [site: string, comment: string]>('jira-worker:', (site, comment) => site.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '') + '|' + comment) },
+  /**
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;
    * per-stream cursor, start times by kind, and ETag; default-branch CI state; and per-PR CI fingerprint and revision (`revision`
    * counts reported CI changes so each produces a distinct Trigger ID).

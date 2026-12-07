@@ -6,7 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
-import { family, record } from '../kv.ts'
+import { KV, record } from '../kv.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { ContextMessage, ContextPart, Localized, SourceKind } from './kind.ts'
 import { runAtlassianExport } from './atlassian-export.ts'
@@ -28,7 +28,7 @@ export type JiraConfig = z.infer<typeof JiraConfigSchema>
 /** The issues matching the JQL at the last poll, with how often each came to match; undefined before the first poll. */
 const MATCHING = record<Record<string, { entries: number; present: boolean }>>('jira-matching')
 /** The Jira comment each outbound message became, by message ID, so a retried send does not post twice. */
-const SENT = family<string, [message: string]>('jira-sent:')
+const SENT = KV.jira.sent
 
 /** Calls one tool of dsh-atlassian-plugin and returns its text; the plugin registers them once it is signed in. */
 export type AtlassianCall = (tool: string, args: Record<string, unknown>, signal?: AbortSignal) => Promise<string>
@@ -285,6 +285,8 @@ export async function pollComments(ctx: SourceContext, call: AtlassianCall, conf
         if (!comment.created || !(Date.parse(comment.created) > since)) continue
         // A comment this Source posted (an acknowledgement, question or ready note) is already on the ticket: skip it.
         if (own.has(comment.id)) continue
+        // A worker's comment is recorded when its call returns, possibly while this poll waited for Jira: look it up now.
+        if (ctx.state.get(KV.jira.worker(siteOf(config), comment.id))) continue
         const human = !!comment.author && comment.author.accountType !== 'app' && !GITLAB_MENTION.test(textOf(comment.body))
         if (await ctx.receive(commentTrigger(parsed.data, comment, human, config)) === 'stored') passed += 1
       }
