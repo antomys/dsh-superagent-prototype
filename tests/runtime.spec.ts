@@ -1465,6 +1465,29 @@ it('keeps post-merge work open when the host restarts between two PR merges', as
   expect(next.store.replyStatus(id)).toBeDefined()
 })
 
+it('recovers a merge read from session history when the host stopped before saving the read receipt', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const pr = { source: 'github', id: '42' }
+  runtime.engine.bindThread(ticket.id, pr, true)
+  runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
+  await runtime.idle()
+  // The Session saved the input it took, but the Engine did not receive its read event before the stop.
+  const [message] = agents.get(sessionId)!.inbox.nextStep.splice(0)
+  expect(message).toBeDefined()
+  expect(runtime.store.tickets.get(ticket.id)!.inputs.find(isMergeInput)?.readAt).toBeNull()
+  const persistence = (runtime as unknown as { ctx: Context }).ctx.sessionPersistence
+  vi.spyOn(persistence, 'open').mockImplementation(async id => ({
+    read: async (offset: number) => ({ events: id === sessionId && offset === 0 ? [{ type: 'user/message', data: message }] : [] }),
+    [Symbol.asyncDispose]: async () => {},
+  } as never))
+
+  const next = await restart()
+  await next.ready; await next.idle()
+  expect(relays(sessionId).filter(item => typeof item.text === 'string' && item.text.includes('github:42 was merged'))).toHaveLength(1)
+  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Merge verified' })
+  expect(next.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
+})
+
 it('restarts a worker that was mid-work when the host stopped with the recovery note, and records no end of its turn', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'halfway' })

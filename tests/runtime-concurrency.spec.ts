@@ -852,17 +852,21 @@ describe('what a worker read', () => {
     expect(ticket().assignments).toHaveLength(2)
     expect(ticket().undelivered).toEqual([])
   })
-  it('keeps an unread merge pending when restart preserves a blocked assignment', async () => {
+  it.each(['blocked', 'failed'] as const)('keeps a merge pending when restart preserves a %s report made in the receipt’s millisecond', async state => {
     const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
     const pr = { source: 'github', id: '7' }
     const agent = h.agents.get(one.sessionId)!
     const copies = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('github:7 was merged'))
     h.runtime.engine.bindThread(one.ticket.id, pr, true)
-    h.runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
-    await h.runtime.idle()
-    expect(copies()).toHaveLength(1)
-    await later()
-    h.runtime.engine.report(one.ticket.id, { state: 'blocked', summary: 'Waiting on a person' })
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.now() })
+    try {
+      h.runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
+      await h.runtime.idle()
+      expect(copies()).toHaveLength(1)
+      const receivedAt = latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.deliveredAt
+      const reported = h.runtime.engine.report(one.ticket.id, { state, summary: 'Waiting on a person' })
+      expect(latestAssignment(reported)?.report?.at).toBe(receivedAt)
+    } finally { vi.useRealTimers() }
     agent.inbox.remove(copies()[0]![0].id)
     h.runtime.executor.resume(); await h.runtime.idle()
     expect(agent.status).toBe('idle')

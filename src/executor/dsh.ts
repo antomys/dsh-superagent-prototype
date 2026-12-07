@@ -342,7 +342,13 @@ export class DshExecutor implements Executor {
     const message = inputMessage(input, trigger)
     if (message === undefined) return
     const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
-    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
+    let inHistory = false
+    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live, seen => { inHistory = seen })
+    // A restart can leave the read in the Session's history but not in the ticket. An inbox copy is not a read.
+    if (inHistory && isMergeInput(input) && input.readAt == null) {
+      const current = this.host.store.tickets.get(ticket.id)
+      if (current && runningAssignment(current)?.id === assignment.id) this.host.engine.inputsRead(ticket.id, [input.id])
+    }
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {

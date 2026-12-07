@@ -62,17 +62,18 @@ export class AgentDelivery {
     const id = messageId(requestId)
     return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
   }
-  /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
+  /** Delivers once and flushes Session persistence; `accepted` says whether the message was already in history, not just in the inbox. */
   async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, signal: AbortSignal, authorize?: () => void,
-    accepted?: () => void): Promise<void> {
+    accepted?: (inHistory: boolean) => void): Promise<void> {
     signal.throwIfAborted()
     const seen = await this.history(agent)
     signal.throwIfAborted()
     if (this.ctx.agents.get(agent.id) !== agent) throw new Error('Delivery target was disposed')
     authorize?.()
     const id = messageId(requestId)
+    const inHistory = seen.ids.has(id)
     const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
-    if (!seen.ids.has(id) && !pending) {
+    if (!inHistory && !pending) {
       const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }
       const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }], source })
@@ -80,7 +81,7 @@ export class AgentDelivery {
       else if (mode === 'steer') agent.steer(message)
       else agent.followup(message)
     }
-    accepted?.()
+    accepted?.(inHistory)
     await this.ctx.sessionPersistence.flush()
   }
 }

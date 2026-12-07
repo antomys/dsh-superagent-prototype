@@ -139,10 +139,14 @@ export class Assignments extends EnginePart {
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
-    if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => {
-      const input = ticket.inputs.find(item => item.id === id)
-      return !automatic(input) || isMergeInput(input)
-    })
+    if (state === 'blocked' || state === 'failed') {
+      // Earlier acknowledgements can share this report's timestamp but cannot lift the new wait.
+      delete assignment.deliveredAt
+      ticket.undelivered = ticket.undelivered.filter(id => {
+        const input = ticket.inputs.find(item => item.id === id)
+        return !automatic(input) || isMergeInput(input)
+      })
+    }
     this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
