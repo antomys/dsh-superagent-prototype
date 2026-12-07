@@ -165,7 +165,8 @@ beforeEach(async () => {
       const agentCtx = new Context()
       const preset = {}
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
-        'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+        'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
+        'mcp__playwright__browser_navigate', 'mcp__playwright-sbg2__browser_click', 'mcp__playwright-x__other', 'mcp__other__tool']
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -175,6 +176,7 @@ beforeEach(async () => {
           const own = scope === agents.get(sessionId)
           return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
         },
+        schemas: (scope?: object) => scope === preset ? inherited.map(name => ({ name })) : [],
         restrict: vi.fn((rule: { allow: string[] }) => {
           if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
           restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
@@ -215,7 +217,7 @@ beforeEach(async () => {
   runtime.store.saveSettings({ ...runtime.store.settings(), policy: { ...runtime.store.settings().policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } }, eval: { ...runtime.store.settings().eval, mode: 'auto' }, sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT() } }, feishu: { enabled: true, config: { cli: BOT(), chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
   deliveries.mockClear()
 })
-afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+afterEach(async () => { process.env.DSH_SUPERAGENT_BROWSER_TOOLS = '/nonexistent/browser-tools.json'; expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
 
 it('relays an explicit member mention as a candidate and creates the ticket, acknowledgement, subscription and worker on accept', async () => {
   const { trigger, ticket, sessionId } = await acceptedTicket()
@@ -1566,6 +1568,44 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+})
+
+describe('browser MCP tools for workers', () => {
+  const browserConfig = (content?: string) => {
+    const file = join(directory, 'browser-tools.json')
+    if (content !== undefined) writeFileSync(file, content)
+    process.env.DSH_SUPERAGENT_BROWSER_TOOLS = file
+  }
+  const BASE = ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill']
+  const BROWSER = ['mcp__playwright__browser_navigate', 'mcp__playwright-sbg2__browser_click']
+  const subagentOf = async (id: string, parent: string) => {
+    await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: id })
+    const agent = agents.get(id)! as unknown as { session: { header: { parentSession?: string } } }
+    agent.session.header = { parentSession: parent }
+    await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent } as never)
+  }
+  it('lets a worker and its subagent use every tool of a configured server, and no other MCP tool', async () => {
+    browserConfig('{"servers":["playwright","playwright-sbg2"]}')
+    const { sessionId } = await acceptedTicket()
+    await subagentOf('child-1', sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...BROWSER] }])
+    expect(restricts.get('child-1')).toEqual([{ allow: [...BASE, ...BROWSER] }])
+  })
+  it('keeps the main Session\'s tools unchanged', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    await acceptedTicket()
+    expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', 'schedule_create'] }])
+  })
+  it('changes nothing without a config file, or with no server', async () => {
+    browserConfig()
+    const first = await acceptedTicket()
+    expect(restricts.get(first.sessionId)).toEqual([{ allow: BASE }])
+  })
+  it('changes nothing for an empty server list', async () => {
+    browserConfig('{"servers":[]}')
+    const { sessionId } = await acceptedTicket()
+    expect(restricts.get(sessionId)).toEqual([{ allow: BASE }])
+  })
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {

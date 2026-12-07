@@ -279,12 +279,13 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 
 ## Local configuration files
 
-Three optional JSON files under `~/.config/dsh-superagent/` (mode 600; each path has an environment override). None is a Setting.
+Four optional JSON files under `~/.config/dsh-superagent/` (mode 600; each path has an environment override). None is a Setting.
 
 | File | Environment override | Holds |
 | --- | --- | --- |
 | `webhook.json` | `DSH_SUPERAGENT_WEBHOOK` | `enabled` (default `false`), `host` (`127.0.0.1`), `port` (`3083`), `secretFile` (path of the secret, mode 600, at least 16 characters), `header` (`x-webhook-secret`) |
 | `scheduled-tasks.json` | `DSH_SUPERAGENT_SCHEDULED_TASKS` | `defaultModel`: `{"provider", "model", "reasoningEffort"?}` |
+| `browser-tools.json` | `DSH_SUPERAGENT_BROWSER_TOOLS` | `servers`: names of MCP servers (as configured in the profile) whose tools Executor Sessions and their subagents may use, matched by the `mcp__<server>__` prefix; none by default. The main Session is unaffected; a change applies to workers started after it |
 | `atlassian-export.json` | `DSH_SUPERAGENT_ATLASSIAN_EXPORT` | the Atlassian export (see 007) |
 
 **Webhook.** While enabled, `POST http://<host>:<port>/webhook/jira` with the secret in `x-webhook-secret` (or `Authorization: Bearer <secret>`) makes the Jira Source poll now instead of at the next interval; the request body is ignored. A request without the right secret gets 401, whatever its method or path. The Jira Source reads the file at the start of each poll, so a change takes effect within one polling interval; the Jira health detail ends with `webhook listening on …` or `webhook off` and the reason. Keep it disabled until a tunnel to the port exists, and never expose the panel's port.

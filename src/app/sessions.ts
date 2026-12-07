@@ -20,7 +20,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
-import { foreignIssue, scheduleDefaultModel, scheduleModel } from './guards.ts'
+import { foreignIssue, scheduleDefaultModel, scheduleModel, workerMcpServers } from './guards.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -78,7 +78,7 @@ const WRITE_ATLASSIAN_TOOLS = ['createConfluencePage', 'updateConfluencePage', '
 const READ_GITLAB_TOOLS = ['gitlab_read', 'gitlab_get_merge_request', 'gitlab_get_job_log', 'gitlab_list_merge_requests']
 /**
  * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list and
- * subagents. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
+ * subagents, and the tools of the MCP servers in `browser-tools.json`. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
@@ -350,7 +350,9 @@ export class Sessions {
   private workOnly(agent: Agent, ticketId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    const servers = workerMcpServers().map(server => `mcp__${server}__`)
+    const mcp = servers.length ? agent.ctx.tools.schemas(parent).map(tool => tool.name).filter(name => servers.some(prefix => name.startsWith(prefix))) : []
+    const allow = [...WORK_TOOLS, ...mcp].filter(name => agent.ctx.tools.get(name, parent))
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const current = store.tickets.get(ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
