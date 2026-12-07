@@ -1706,6 +1706,12 @@ describe('browser MCP tools for workers', () => {
   })
 })
 
+it('gives a worker the antigravity_delegate tool when the profile has it', async () => {
+  lateTools.push('antigravity_delegate')
+  const { sessionId } = await acceptedTicket()
+  expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill', 'antigravity_delegate'] }])
+})
+
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
   const { sessionId } = await acceptedTicket()
   await runtime.idle()
