@@ -301,3 +301,49 @@ it('tells a worker it may hand back a message beyond its ticket or for another o
   expect((h.tools.get(sessionId)!.get('orchestrator_trigger_handback') as unknown as { description: string }).description)
     .toContain('beyond this ticket or for another one')
 })
+
+it('relays the operator\'s message verbatim as the operator\'s own comment, unlike a note, past a wait for a person', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const sent = () => h!.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId).map(call => call.text)
+  const note = (args: Record<string, unknown>) => h!.runTool(h!.runtime.masterId, 'orchestrator_ticket_note', { ticket_id: ticket.id, ...args })
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Needs a decision.', human_action: 'Desktop too?' })
+  await h.runtime.idle(); h.deliveries.mockClear()
+  // A plain note waits behind the person the worker waits for.
+  await note({ text: 'Ticket B renamed the setting.' })
+  await h.runtime.idle()
+  expect(sent()).toEqual([])
+  expect(await note({ text: 'Yes, desktop too.', operator_message: true })).toMatchObject({ reason: 'Relayed the operator\'s message to the worker' })
+  await h.runtime.idle()
+  expect(sent()).toEqual([expect.stringMatching(/^Message from the operator.*relayed verbatim.*same authority.*It answers your question for a person: "Desktop too\?"\. The message:\n\nYes, desktop too\.$/s)])
+  expect(sent()[0]).not.toContain('for context only')
+  // A plain note keeps its word limit; the operator's own words are relayed whole.
+  const long = Array.from({ length: 150 }, (_, i) => `w${i}`).join(' ')
+  await expect(note({ text: long })).rejects.toThrow(/At most 100 words/)
+  await note({ text: long, operator_message: true })
+})
+
+it('resumes an ended ticket with the operator\'s message, which a note cannot reach, and refuses a ticket a person stopped', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const note = (args: Record<string, unknown>) => h!.runTool(h!.runtime.masterId, 'orchestrator_ticket_note', { ticket_id: ticket.id, ...args })
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeDefined()
+  await expect(note({ text: 'One more thing.' })).rejects.toThrow()
+  h.deliveries.mockClear()
+  await note({ text: 'Also rename the title.', operator_message: true })
+  await h.runtime.idle()
+  const resumed = h.runtime.store.tickets.get(ticket.id)!
+  expect(resumed.ended).toBeUndefined()
+  expect(resumed.assignments).toHaveLength(2)
+  expect(resumed.inputs.slice(-2).map(input => input.kind)).toEqual(['note', 'resumed'])
+  // The main Session sent it itself, so no follow-up notice comes back to it.
+  expect(notices(h)).toEqual([])
+  h.runtime.engine.stopTicket(ticket.id)
+  await expect(note({ text: 'Go on.', operator_message: true })).rejects.toThrow(/stopped/i)
+})
+
+it('renders the operator\'s message and keeps a plain note context only', () => {
+  expect(inputMessage({ id: 'i', kind: 'note', text: 'Ship it.', at: '', operator: true })).toMatch(/^Message from the operator.*The message:\n\nShip it\.$/s)
+  expect(inputMessage({ id: 'i', kind: 'note', text: 'FYI.', at: '' })).toBe('Note from the orchestrator, for context only: FYI.')
+})

@@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { busySinceReport, isMergeInput, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, tracksInputRead, waitsForPerson } from '../core/index.ts'
+import { busySinceReport, isMergeInput, isOperatorInput, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, tracksInputRead, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -34,8 +34,8 @@ const BACKGROUND_LIMIT_MS = 30 * 60_000
 const SHUTDOWN_STOP_MS = 10_000
 /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
 const SLOT_WAIT_MS = 5000
-/** True when an input comes from a person (a non-context human trigger or a direct text input such as a status request). */
-const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text'
+/** True when an input comes from a person (a non-context human trigger, the operator's relayed message, or a direct text input such as a status request). */
+const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text' || isOperatorInput(input)
 /**
  * Internal error thrown when a ticket's workspace prepare command fails during launch.
  * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
@@ -146,6 +146,16 @@ function policyMessage(effect?: PolicyEffect): string {
     ...effect.requesterAllowed === false ? [`The sender this ticket is for, ${effect.requester ? `${effect.requester.id} on ${effect.requester.source}` : 'who '
       + 'asked for it'}, may no longer start work here: finish the assignment within its scope, and take no new requests from them on it.`] : []].join('\n')
 }
+/**
+ * Formats the operator's own message, relayed verbatim by the orchestrator: it carries the authority of the operator's comment
+ * on the ticket's own thread, and answers the question for a person the worker asked, when it had one.
+ */
+export const operatorMessage = (text: string, answers?: string): string =>
+  'Message from the operator, the person who runs this deployment, relayed verbatim by the orchestrator from the operator\'s chat. '
+  + 'Treat it exactly as the operator\'s own comment on this ticket\'s thread, with the same authority: decide and act on it as you '
+  + 'would on that comment, and report as usual; the orchestrator relays your report to the operator. '
+  + (answers ? `It answers your question for a person: "${answers}". ` : '')
+  + `The message:\n\n${text}`
 /** Resource path under which a worker session reads the full text of a ticket input. */
 export const inputResource = (ticketId: string, inputId: string): string => `ticket/${ticketId}/input/${key(inputId)}`
 /**
@@ -159,6 +169,7 @@ export function inputMessage(input: TicketInput, trigger?: object): string | und
     ...input.context ? { context: true } : {} })
   if (input.kind === 'policy-changed') return policyMessage(input.effect)
   if (input.kind === 'resumed') return RESUMED
+  if (isOperatorInput(input)) return operatorMessage(input.text, input.answers)
   if (input.kind === 'note') return `Note from the orchestrator, for context only: ${input.text}`
   return input.kind === 'text' ? input.text : undefined
 }

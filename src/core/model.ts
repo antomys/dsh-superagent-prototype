@@ -256,14 +256,21 @@ export type TicketInput =
   | { id: string; kind: 'policy-changed'; from: string; to: string; at: string; effect?: PolicyEffect }
   /** A Decision reopened the ticket; written before ended tickets resumed on their own. */
   | { id: string; kind: 'reopen'; decisionId: string; at: string }
-  /** A human's message on one of its Threads resumed the ended ticket under its unchanged Mandate. */
-  | { id: string; kind: 'resumed'; triggerId: string; at: string }
+  /** A human's message on one of its Threads, or the operator's message (no `triggerId`), resumed the ended ticket under its unchanged Mandate. */
+  | { id: string; kind: 'resumed'; triggerId?: string; at: string }
   | { id: string; kind: 'text'; text: string; at: string }
-  /** Context from the orchestrator. Verified merge notes are tracked so a restart can replay them until read. */
-  | ({ id: string; kind: 'note'; text: string; at: string; verifiedMerge?: true } & InputRead)
+  /**
+   * Context from the orchestrator. Verified merge notes are tracked so a restart can replay them until read. An `operator`
+   * note is the operator's own message, relayed verbatim: it counts as a person's message on the ticket's own Thread, and
+   * `answers` is the ticket's question for a person it came to.
+   */
+  | ({ id: string; kind: 'note'; text: string; at: string; verifiedMerge?: true; operator?: true; answers?: string } & InputRead)
 
 export const tracksInputRead = (input: TicketInput): input is Extract<TicketInput, { kind: 'trigger' | 'note' }> =>
-  input.kind === 'trigger' || isMergeInput(input)
+  input.kind === 'trigger' || isMergeInput(input) || isOperatorInput(input)
+/** Whether an input is the operator's own message, relayed by the orchestrator, which counts as a person's. */
+export const isOperatorInput = (input: TicketInput | undefined): input is Extract<TicketInput, { kind: 'note' }> & { operator: true } =>
+  input?.kind === 'note' && input.operator === true
 /** Whether an input is a verified merge note, distinguished from ordinary notes for delivery and retry. */
 export const isMergeInput = (input: TicketInput | undefined): input is Extract<TicketInput, { kind: 'note' }> & { verifiedMerge: true } =>
   input?.kind === 'note' && input.verifiedMerge === true
@@ -364,11 +371,11 @@ export function readUntil(ticket: Pick<Ticket, 'assignments'>, progress = true):
   return [report?.at ?? '', ...ticket.assignments.map(assignment => assignment.idleAt ?? '')].reduce((a, b) => a > b ? a : b)
 }
 /**
- * Whether a ticket waits for a person: its latest Assignment reported blocked or failed, and no person's message reached it
- * since. A later report that is neither, a person's message, or a retry, which starts a new Assignment, lifts it.
+ * Whether a ticket waits for a person: its latest Assignment reported blocked or failed, and no person's message, the
+ * operator's included, reached it since. A later report that is neither, a person's message, or a retry, which starts a new Assignment, lifts it.
  */
 export function waitsForPerson(ticket: Ticket): boolean {
   const report = latestAssignment(ticket)?.report
   if (report?.state !== 'blocked' && report?.state !== 'failed') return false
-  return !ticket.inputs.some(input => input.kind === 'trigger' && input.human && !input.context && input.at > report.at)
+  return !ticket.inputs.some(input => ((input.kind === 'trigger' && input.human && !input.context) || isOperatorInput(input)) && input.at > report.at)
 }
