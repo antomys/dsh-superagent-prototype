@@ -22,11 +22,15 @@ const JiraConfigSchema = z.object({
   jql: z.string().trim().default('assignee = currentUser() AND status = "In Progress"'),
   pollSeconds: z.number().int().min(30).max(3600).default(60),
   failuresBeforeError: z.number().int().min(1).max(20).default(3),
+  startDateField: z.string().trim().regex(/^(customfield_\d+)?$/, 'a field id such as customfield_12345').default(''),
+  startDateTimeZone: z.string().trim().default('UTC').refine(zone => { try { new Intl.DateTimeFormat('en', { timeZone: zone }); return true } catch { return false } }, 'an IANA time zone such as America/Toronto'),
 }).strict()
 export type JiraConfig = z.infer<typeof JiraConfigSchema>
 
 /** The issues matching the JQL at the last poll, with how often each came to match; undefined before the first poll. */
 const MATCHING = record<Record<string, { entries: number; present: boolean }>>('jira-matching')
+/** The issue Triggers whose start date was attempted, so a restart retries only one not yet attempted and none twice. */
+const START_DATE_DONE = family<true, [trigger: string]>('jira-start-date:')
 /** The Jira comment each outbound message became, by message ID, so a retried send does not post twice. */
 const SENT = KV.jira.sent
 
@@ -122,6 +126,8 @@ export function jiraKind(call: ReturnType<typeof atlassianCaller>, state: () => 
       { key: 'site', type: 'text', pattern: '[A-Za-z0-9.\\-]+', label: { zh: 'Jira 站点', en: 'Jira site' }, hint: { zh: '例如 example.atlassian.net', en: 'Such as example.atlassian.net' } },
       { key: 'cloudId', type: 'text', label: { zh: 'Cloud ID', en: 'Cloud ID' }, advanced: true, hint: { zh: '空着时用站点名。', en: 'Empty uses the site name.' } },
       { key: 'jql', type: 'text', label: { zh: 'JQL', en: 'JQL' }, hint: { zh: '问题每次进入这个查询的结果就是一次请求。第一次轮询时已在结果里的问题不算。', en: 'Each time an issue enters this query\'s results it is a request. Issues already in the results at the first poll do not count.' } },
+      { key: 'startDateField', type: 'text', advanced: true, label: { zh: '开始日期字段', en: 'Start date field' }, hint: { zh: '字段 ID，例如 customfield_12345。问题以 In Progress 进入 JQL 时，若该字段为空，则写入进入当天。空着则不写。', en: 'A field id such as customfield_12345. An issue that enters the JQL in status In Progress gets the day it entered in this field, if the field is empty. Empty writes nothing.' } },
+      { key: 'startDateTimeZone', type: 'text', advanced: true, label: { zh: '开始日期时区', en: 'Start date time zone' }, hint: { zh: 'IANA 时区，例如 America/Toronto；默认 UTC。', en: 'An IANA time zone such as America/Toronto; default UTC.' } },
       { key: 'pollSeconds', type: 'number', advanced: true, min: 30, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' } },
       { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' } },
     ],
@@ -193,7 +199,8 @@ export function jiraKind(call: ReturnType<typeof atlassianCaller>, state: () => 
 }
 
 /** One poll: the issues matching the JQL now; each one that was not matching before becomes a Trigger. */
-export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: JiraConfig, signal?: AbortSignal): Promise<string> {
+export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: JiraConfig, signal?: AbortSignal,
+  startDateFailed: (line: string) => void = () => {}): Promise<string> {
   const site = siteOf(config)
   if (!site) throw new Error('The Jira Source names no site')
   const issues: Issue[] = []
@@ -222,7 +229,11 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
     const seen = matching[issue.key]
     if (seen?.present) continue
     const entry = (seen?.entries ?? 0) + 1
-    await ctx.receive(issueTrigger(issue, entry, config))
+    const trigger = issueTrigger(issue, entry, config)
+    await ctx.receive(trigger)
+    // A Trigger the Engine already holds, after a restart, still gets its start date if none was attempted.
+    const failure = await setStartDate(ctx, call, config, issue, trigger)
+    if (failure) startDateFailed(failure)
     ctx.threads.describe(SOURCE + ':' + issue.key, { label: issue.key + ' ' + (issue.fields.summary ?? ''), url: issueUrl(config, issue.key) })
     matching[issue.key] = { entries: entry, present: true }
     ctx.state.set(MATCHING, matching)
@@ -232,6 +243,29 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
   if (complete) for (const [issueKey, seen] of Object.entries(matching)) if (seen.present && !now.has(issueKey)) matching[issueKey] = { ...seen, present: false }
   ctx.state.set(MATCHING, matching)
   return issues.length + ' issues matching; ' + started + ' new'
+}
+
+/**
+ * When an issue entered the JQL in status In Progress, sets the start date field to the day of its Trigger in the configured
+ * zone if the field is present and empty when read (an edit between the read and the write can be overwritten). Attempted once
+ * per Trigger, marked after the attempt, success or failure.
+ * @returns a line when it failed; it never throws.
+ */
+async function setStartDate(ctx: SourceContext, call: AtlassianCall, config: JiraConfig, issue: Issue, trigger: Trigger): Promise<string | undefined> {
+  const field = config.startDateField
+  if (!field || issue.fields.status?.name.toLowerCase() !== 'in progress' || ctx.state.get(START_DATE_DONE(trigger.id))) return undefined
+  try {
+    const cloudId = siteOf(config)
+    const read = json(await call('getJiraIssue', { cloudId, issueIdOrKey: issue.key, fields: [field] })) as { fields?: Record<string, unknown> }
+    if (!read.fields || !(field in read.fields)) throw new Error('the answer has no ' + field + ' field')
+    const value = read.fields[field]
+    if (value === null || value === '') {
+      const day = new Date(trigger.at).toLocaleDateString('en-CA', { timeZone: config.startDateTimeZone })
+      await call('editJiraIssue', { cloudId, issueIdOrKey: issue.key, fields: { [field]: day } })
+    }
+    return undefined
+  } catch (error) { return 'start date of ' + issue.key + ' not set: ' + String(error) }
+  finally { ctx.state.set(START_DATE_DONE(trigger.id), true) }
 }
 
 /** The comment GitLab's Jira integration posts when a commit or merge request names the issue; it posts as a user account. */
@@ -297,6 +331,8 @@ export async function pollComments(ctx: SourceContext, call: AtlassianCall, conf
 
 async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSignal, wake = new Wake(), webhook?: { sync(): Promise<string> }): Promise<void> {
   let failures = 0
+  // Start date failures wait here for the next report, so an error later in the poll does not lose them.
+  const lost: string[] = []
   await ctx.ready
   if (!ctx.configured()) { ctx.report('jira', health('paused', 'setupPending')); return }
   while (!signal.aborted) {
@@ -304,16 +340,16 @@ async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSigna
     const hook = await webhook?.sync()
     try {
       if (config) {
-        const detail = await pollJira(ctx, call, config, signal)
+        const detail = await pollJira(ctx, call, config, signal, line => lost.push(line))
         const comments = await pollComments(ctx, call, config, signal)
         await runAtlassianExport(ctx, call, config)
-        ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments' + (hook ? '; ' + hook : ''), at: new Date().toISOString() })
+        ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments' + lost.splice(0).map(line => '; ' + line).join('') + (hook ? '; ' + hook : ''), at: new Date().toISOString() })
       }
       else ctx.report('jira', health('paused', 'sourceOff'))
       failures = 0
     } catch (error) {
       failures += 1
-      if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 1)) ctx.report('jira', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
+      if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 1)) ctx.report('jira', health('error', 'pollFailures', { count: String(failures), error: String(error) + lost.splice(0).map(line => '; ' + line).join('') }))
     }
     await wake.wait((ctx.config<JiraConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
   }
