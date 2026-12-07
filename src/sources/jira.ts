@@ -30,10 +30,8 @@ export type JiraConfig = z.infer<typeof JiraConfigSchema>
 /** The issues matching the JQL at the last poll, with how often each came to match; undefined before the first poll. */
 const MATCHING = record<Record<string, { entries: number; present: boolean }>>('jira-matching')
 /** The Jira comment each outbound message became, by message ID, so a retried send does not post twice. */
-/** Whether the existing tickets were noted when the start date was first enabled, so only later acceptances write it. */
-const START_DATE_BASELINE = record<boolean>('jira-start-date-baseline')
-/** The acceptances and resumes whose issue the start date was already handled for. */
-const START_DATE_DONE = family<true, [event: string]>('jira-start-date:')
+/** The instant up to which tickets were already considered for the start date; it moves on every poll, enabled or not. */
+const START_DATE_CURSOR = record<string>('jira-start-date-cursor')
 const SENT = family<string, [message: string]>('jira-sent:')
 
 /** Calls one tool of dsh-atlassian-plugin and returns its text; the plugin registers them once it is signed in. */
@@ -243,34 +241,35 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
 }
 
 /**
- * Sets the configured start date field to today, in the configured zone, on the issue of each ticket accepted from an issue
- * entering the JQL or resumed by one doing so again, when the field is empty; it never overwrites a value. An event is handled
- * once, even when it fails. Tickets that existed when the setting was first enabled are not touched.
+ * Sets the configured start date field, on the issue of each ticket accepted from an issue entering the JQL or resumed by one
+ * doing so again since the last poll, to the day of that event in the configured zone, when the field is empty when read (a
+ * concurrent edit between the read and the write can be overwritten). The cursor moves on every poll, enabled or not, so
+ * enabling the setting never backfills, and a failure is not retried.
  * shortcut: a resume is recognised by its first waiting Trigger only, so one that starts with a comment is missed; fine while an issue's entry is the usual wake.
  * @returns a line per failure; it never throws.
  */
 export async function setStartDates(ctx: SourceContext, call: AtlassianCall, config: JiraConfig, now = new Date()): Promise<string[]> {
+  const since = ctx.state.get(START_DATE_CURSOR) ?? now.toISOString()
+  ctx.state.set(START_DATE_CURSOR, now.toISOString())
   const field = config.startDateField
   if (!field) return []
-  const events = ctx.tickets.list().flatMap(ticket => [{ id: 'accept:' + ticket.id, trigger: ticket.origin.triggerId },
-    ...ticket.inputs.filter(input => input.kind === 'resumed').map(input => ({ id: input.id, trigger: input.triggerId }))])
-    .filter(event => !ctx.state.get(START_DATE_DONE(event.id)))
-  const first = !ctx.state.get(START_DATE_BASELINE)
-  ctx.state.set(START_DATE_BASELINE, true)
+  const after = (at: string) => at > since
+  const events = ctx.tickets.list().filter(ticket => after(ticket.updatedAt)).flatMap(ticket => [
+    ...after(ticket.createdAt) ? [{ at: ticket.createdAt, trigger: ticket.origin.triggerId }] : [],
+    ...ticket.inputs.flatMap(input => input.kind === 'resumed' && after(input.at) ? [{ at: input.at, trigger: input.triggerId }] : [])])
   const failures: string[] = []
   for (const event of events) {
-    ctx.state.set(START_DATE_DONE(event.id), true)
-    if (first) continue
     const trigger = ctx.triggers.get(event.trigger)
     const issueKey = trigger?.source === SOURCE && trigger.meta.kind === 'issue' ? String(trigger.meta.key ?? '') : ''
     if (!issueKey) continue
     try {
       const cloudId = siteOf(config)
       const issue = json(await call('getJiraIssue', { cloudId, issueIdOrKey: issueKey, fields: [field] })) as { fields?: Record<string, unknown> }
-      const value = issue.fields?.[field]
-      if (value !== null && value !== undefined && value !== '') continue
-      const today = now.toLocaleDateString('en-CA', { timeZone: config.startDateTimeZone })
-      await call('editJiraIssue', { cloudId, issueIdOrKey: issueKey, fields: { [field]: today } })
+      if (!issue.fields || !(field in issue.fields)) throw new Error('the answer has no ' + field + ' field')
+      const value = issue.fields[field]
+      if (value !== null && value !== '') continue
+      const day = new Date(event.at).toLocaleDateString('en-CA', { timeZone: config.startDateTimeZone })
+      await call('editJiraIssue', { cloudId, issueIdOrKey: issueKey, fields: { [field]: day } })
     } catch (error) { failures.push('start date of ' + issueKey + ' not set: ' + String(error)) }
   }
   return failures
