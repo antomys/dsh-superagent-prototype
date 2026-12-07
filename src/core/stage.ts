@@ -16,7 +16,10 @@ export function ticketStage(ticket: Ticket): TicketStage {
   // A human follow-up after a blocked or failed report returns the ticket to the executor.
   if ((report === 'blocked' || report === 'failed') && waitsForPerson(ticket)) return { stage: 'person', action: report }
   if (!assignment || assignment.state === 'pending') return { stage: 'working', action: 'queued' }
-  if (report === 'waiting' || assignment.state === 'ended') return { stage: 'idle' }
+  // A worker that reported waiting works again once an Input reached it since that report and its last turn end.
+  const after = (at?: string) => !!assignment.deliveredAt && assignment.deliveredAt > (at ?? '')
+  const busy = !!assignment.workingOnInput || (after(assignment.report?.at) && after(assignment.idleAt))
+  if ((report === 'waiting' && !busy) || assignment.state === 'ended') return { stage: 'idle' }
   return { stage: 'working' }
 }
 

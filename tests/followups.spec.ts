@@ -2,6 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { repliedTo } from '../src/app/links.ts'
+import { ticketCard } from '../src/app/cards.ts'
 import { inputMessage } from '../src/executor/dsh.ts'
 
 let h: Host | undefined
@@ -356,4 +357,22 @@ it('keeps the answer options a worker offers with its question for a person', as
   await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Asked.', human_action: 'Tablet too?' })
   expect(h.runtime.store.tickets.get(ticket.id)!.attention).not.toHaveProperty('options')
   await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'x', human_action: 'One?', options: ['Only'] })).rejects.toThrow()
+})
+
+it('wakes a worker that reported waiting with every message on its thread, a bot\'s included, and shows it working again', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // As the host records a worker whose turn ended without a report.
+  h.runtime.engine.report(ticket.id, { state: 'waiting', summary: 'Worker ended without a status report.' })
+  await h.runtime.idle()
+  const stage = () => ticketCard(h!.runtime.store.tickets.get(ticket.id)!).state
+  expect(stage()).toBe('idle')
+  for (const [id, human] of [['2', true], ['3', false]] as const) {
+    h.deliveries.mockClear()
+    h.runtime.receive({ ...followup(id, `message ${id}`), human })
+    await h.runtime.idle()
+    expect(h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId).map(call => call.text),
+      `human: ${human}`).toEqual([expect.stringContaining(`message ${id}`)])
+  }
+  expect(stage()).toBe('working')
 })
