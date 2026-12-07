@@ -20,7 +20,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
-import { foreignIssue, postedComment, scheduleDefaultModel, scheduleModel } from './guards.ts'
+import { foreignIssue, postedComment, scheduleDefaultModel, scheduleModel, workerMcpServers } from './guards.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -40,11 +40,14 @@ export interface SessionsHost {
   tools(agent: Agent, ticket?: Ticket): Tool[]
 }
 
+/** What a worker and its subagents work under: the ticket, and the MCP servers whose tools they may use, as read when the worker started. */
+interface WorkScope { ticketId: string; servers: string[] }
 /**
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
- * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
+ * its skills are registered in, and the skills of one prompt revision; its work scope, when it is a worker or a worker's
+ * subagent, whose binding then holds only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
+interface SessionBinding { disposers: (() => void)[]; scope?: Context; work?: WorkScope; skills?: { revision: number; dispose: () => void }; subagent?: true }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
@@ -78,13 +81,13 @@ const WRITE_ATLASSIAN_TOOLS = ['createConfluencePage', 'updateConfluencePage', '
 const READ_GITLAB_TOOLS = ['gitlab_read', 'gitlab_get_merge_request', 'gitlab_get_job_log', 'gitlab_list_merge_requests']
 /**
  * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list and
- * subagents. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
+ * subagents, `antigravity_delegate` when the profile has it, and the tools of the MCP servers in `browser-tools.json`. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent',
-  ...READ_ATLASSIAN_TOOLS, ...WRITE_ATLASSIAN_TOOLS, ...READ_GITLAB_TOOLS]
+  'antigravity_delegate', ...READ_ATLASSIAN_TOOLS, ...WRITE_ATLASSIAN_TOOLS, ...READ_GITLAB_TOOLS]
 /**
  * The DSH tools the main Session works with: skills, reading, the shell and its jobs, delegation to subagents and schedules
  * (operator choice, see cordis.patch.yml), and the read-only Atlassian and GitLab tools. `wait_agent` is left out: what the
@@ -319,7 +322,8 @@ export class Sessions {
           ?? scheduleModel(execution, scheduleDefaultModel(), this.scheduleAcceptsModel(agent))))
     } else {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
-      binding.disposers.push(...this.workOnly(agent, ticket!.id))
+      binding.work = { ticketId: ticket!.id, servers: workerMcpServers() }
+      binding.disposers.push(...this.workOnly(agent, binding.work))
     }
   }
   /** Whether the main Session's `schedule_create` has a `model` parameter, which a DSH with schedule models adds. */
@@ -347,12 +351,45 @@ export class Sessions {
    * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */
-  private workOnly(agent: Agent, ticketId: string): (() => void)[] {
+  private workOnly(agent: Agent, work: WorkScope): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const allow = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
-      const current = store.tickets.get(ticketId)
+    // This agent's own work tools at its start, by its own preset: a tool the profile registers later is never added.
+    const start = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    // `definitions` lists the visible tools without copying their schemas, which `schemas` does on every call; a DSH before it has `schemas` only.
+    const registry = agent.ctx.tools as unknown as Record<'definitions' | 'schemas', ((scope: unknown) => readonly { name: string }[]) | undefined>
+    const visibleNames = () => (registry.definitions ? registry.definitions(parent) : registry.schemas!(parent)).map(tool => tool.name)
+    // Public MCP names are never parsed by DSH and carry no owner, so a tool belongs to the longest name of a server that exists
+    // now (read at each computation, as servers come and go) prefixing it: a listed server does not get the tools of another
+    // whose name extends its own.
+    const names = () => {
+      if (!work.servers.length) return start
+      const visible = visibleNames(), seen = new Set(visible)
+      const existing = ((this.ctx.get('mcpManager') as { list?: () => { name: string }[] } | undefined)?.list?.() ?? []).map(server => server.name)
+      const ranked = [...new Set([...work.servers, ...existing])].sort((a, b) => b.length - a.length)
+      const owner = (name: string) => ranked.find(server => name.startsWith(`mcp__${server}__`))
+      return [...start.filter(name => seen.has(name)), ...visible.filter(name => work.servers.includes(owner(name)!))]
+    }
+    let allow = names()
+    let lift = agent.ctx.tools.restrict({ allow })
+    let busy = false
+    // A server may connect after the worker started: renew the restriction when the registry changes (lifting one changes it too).
+    // The new restriction goes in first, so the worker is never unrestricted; DSH intersects them, and the old one is then lifted.
+    const renew = () => {
+      if (busy) return
+      busy = true
+      try {
+        const next = names()
+        if (next.join() !== allow.join()) {
+          const old = lift
+          lift = agent.ctx.tools.restrict({ allow: next }); allow = next
+          old()
+        }
+      } catch (error) { this.ctx.logger.warn('dsh-superagent could not renew a worker\'s tools: %s', String(error)) } finally { busy = false }
+    }
+    const stop = work.servers.length ? agent.ctx.on('tools/change', renew) : () => {}
+    return [() => { stop(); lift() }, agent.ctx.tools.guard(execution => {
+      const current = store.tickets.get(work.ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       const jira = store.settings().sources.jira?.config as { cloudId?: string; site?: string } | undefined
       return foreignIssue(current, execution, jira?.cloudId || jira?.site || '')
@@ -366,19 +403,27 @@ export class Sessions {
     })]
   }
   /**
-   * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's
-   * permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is left as
-   * it is.
+   * A subagent of an Executor Session, or of one of its subagents, at any depth, which runs under DSH's `standard` preset with
+   * the worker's permissions, gets the same work tools as the worker, and none once the worker's ticket ended. Any other agent is
+   * left as it is.
    */
   private limitSubagent(agent: Agent): void {
-    let parent = agent.session.header.parentSession
-    // Up the subagents' parents to the worker, which are loaded while their subagents run.
-    for (let depth = 0; parent !== undefined && ticketOfSession(parent) === undefined && depth < 8; depth++) {
-      parent = this.ctx.agents.get(parent)?.session.header.parentSession
+    const work = this.workOf(agent.session.header.parentSession)
+    if (!work || !this.host.store.tickets.get(work.ticketId)) return
+    this.bindings.set(agent, { disposers: this.workOnly(agent, work), work, subagent: true })
+  }
+  /** The work scope of a worker or of a subagent in it, found up the parents, which are loaded while their subagents run. */
+  private workOf(session: SessionId | undefined): WorkScope | undefined {
+    const seen = new Set<SessionId>()
+    while (session !== undefined && !seen.has(session)) {
+      seen.add(session)
+      const agent = this.ctx.agents.get(session)
+      const bound = agent && this.bindings.get(agent)?.work
+      if (bound) return bound
+      const ticketId = ticketOfSession(session)
+      if (ticketId !== undefined) return { ticketId, servers: workerMcpServers() }
+      session = agent?.session.header.parentSession
     }
-    const ticketId = parent === undefined ? undefined : ticketOfSession(parent)
-    if (ticketId === undefined || !this.host.store.tickets.get(ticketId)) return
-    this.bindings.set(agent, { disposers: this.workOnly(agent, ticketId), subagent: true })
   }
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {

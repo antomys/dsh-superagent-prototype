@@ -108,3 +108,14 @@ export function scheduleModel({ name, arguments: input }: ToolCall, defaults: Sc
   return 'schedule_create refused: name the model the scheduled task starts on, so it does not run on an expensive default. Pass model '
     + JSON.stringify(defaults) + ' unless the person asked for another model (list_subagent_models lists them).'
 }
+
+const BrowserToolsSchema = z.object({ servers: z.array(z.string().min(1)) }).strict()
+const BROWSER_TOOLS_ENV = 'DSH_SUPERAGENT_BROWSER_TOOLS'
+
+/** The MCP servers whose tools workers may use, from `browser-tools.json` (`{"servers": ["name", ...]}`); none when there is no file or it is not valid. */
+export function workerMcpServers(path = configPath('browser-tools.json', BROWSER_TOOLS_ENV)): string[] {
+  try {
+    const raw = readJson(path)
+    return raw === undefined ? [] : BrowserToolsSchema.parse(raw).servers
+  } catch { return [] }
+}
