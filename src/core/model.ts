@@ -223,6 +223,8 @@ export interface Assignment {
   endedAt?: string
   endedReason?: string
   report?: { state: ReportState; summary: string; at: string }
+  /** A worker step took new input since its latest report or the end of its previous turn. */
+  workingOnInput?: true
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -232,20 +234,24 @@ export interface Assignment {
   idleAt?: string
 }
 
+/** Whether work arrived or began after the Assignment's last report. */
+export const busySinceReport = (assignment?: Assignment): boolean =>
+  !!(assignment?.workingOnInput || (assignment?.deliveredAt && assignment.report && assignment.deliveredAt >= assignment.report.at))
+
+interface InputRead {
+  /** When the worker's Session took the message into a step; `null` while it waits in the Session. */
+  readAt?: string | null
+  /** The Assignment it was last delivered to. */
+  deliveredTo?: string
+}
+
 export type TicketInput =
   /** A Trigger on one of its Threads, or attached to it; `human` when a person wrote it. */
-  | { id: string; kind: 'trigger'; triggerId: string; at: string; note?: string; human?: true
+  | ({ id: string; kind: 'trigger'; triggerId: string; at: string; note?: string; human?: true
     /** It reached the ticket only on a Thread its Executor follows for context. */
     context?: true
-    /**
-     * When the worker's Session took the message that carried it into a step, from which its model reads it; `null` while
-     * it waits in the Session. One delivered before reads were recorded has none, and counts as read from `deliveredAt`.
-     */
-    readAt?: string | null
-    /** The Assignment it was last delivered to. */
-    deliveredTo?: string
-    /** When an earlier version handed it to the worker. */
-    deliveredAt?: string }
+    /** When an earlier version handed it to the worker, before reads were recorded. */
+    deliveredAt?: string } & InputRead)
   /** The Policy changed in a way that bears on the ticket, as `effect` says; Inputs written before effects have none. */
   | { id: string; kind: 'policy-changed'; from: string; to: string; at: string; effect?: PolicyEffect }
   /** A Decision reopened the ticket; written before ended tickets resumed on their own. */
@@ -253,8 +259,14 @@ export type TicketInput =
   /** A human's message on one of its Threads resumed the ended ticket under its unchanged Mandate. */
   | { id: string; kind: 'resumed'; triggerId: string; at: string }
   | { id: string; kind: 'text'; text: string; at: string }
-  /** A fact the main Session gave the ticket from other work: context, which asks for nothing and grants nothing. */
-  | { id: string; kind: 'note'; text: string; at: string }
+  /** Context from the orchestrator. Verified merge notes are tracked so a restart can replay them until read. */
+  | ({ id: string; kind: 'note'; text: string; at: string; verifiedMerge?: true } & InputRead)
+
+export const tracksInputRead = (input: TicketInput): input is Extract<TicketInput, { kind: 'trigger' | 'note' }> =>
+  input.kind === 'trigger' || isMergeInput(input)
+/** Whether an input is a verified merge note, distinguished from ordinary notes for delivery and retry. */
+export const isMergeInput = (input: TicketInput | undefined): input is Extract<TicketInput, { kind: 'note' }> & { verifiedMerge: true } =>
+  input?.kind === 'note' && input.verifiedMerge === true
 
 /**
  * How a Policy change bears on a ticket: the rules it was accepted under that changed, with their instruction now, or no
@@ -324,6 +336,10 @@ export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.en
 /** How a ticket ended. */
 export const ticketOutcome = (ticket: Pick<Ticket, 'ended'>): TicketOutcome | undefined => ticket.ended?.outcome
 export const runningAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.find(assignment => assignment.state === 'running')
+/** Unread merges waiting in the delivery queue or the current Assignment's inbox. */
+export const unreadMergeIds = (ticket: Ticket, assignment?: Assignment): string[] => ticket.inputs.flatMap(input =>
+  isMergeInput(input) && input.readAt == null && (ticket.undelivered.includes(input.id) || (!!assignment && input.deliveredTo === assignment.id))
+    ? [input.id] : [])
 /**
  * Whether a Trigger reached a ticket: it started the ticket, came to it as an Input, or is on a Thread the ticket subscribes
  * to; with `context` false, not a Thread the ticket follows only for context, where its worker may read but not write.
