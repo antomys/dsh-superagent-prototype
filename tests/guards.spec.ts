@@ -105,4 +105,22 @@ describe('postedComment', () => {
     const edit = { name: 'mcp__atlassian__addCommentToJiraIssue', arguments: { cloudId: SITE, issueIdOrKey: 'ABC-1', commentBody: 'hi', commentId: '10042' } }
     expect(postedComment(edit, text('{"id":"10042"}'))).toBeUndefined()
   })
+  it('reads the id from whichever text block holds the JSON, whatever the other blocks say', () => {
+    const blocks = (...texts: string[]) => ({ isError: false, content: texts.map(text => ({ type: 'text', text })) })
+    expect(postedComment(comment('ABC-1'), blocks('{"id":"1"}', 'Done.'))).toBe('1')
+    expect(postedComment(comment('ABC-1'), blocks('Added {to ABC-1}', '{"id":"2"}'))).toBe('2')
+  })
+  it('treats only a non-empty commentId as an edit', () => {
+    const call = (commentId: unknown) => ({ name: 'mcp__atlassian__addCommentToJiraIssue', arguments: { cloudId: SITE, issueIdOrKey: 'ABC-1', commentBody: 'hi', commentId } })
+    expect(postedComment(call(''), text('{"id":"3"}'))).toBe('3')
+    expect(postedComment(call(null), text('{"id":"4"}'))).toBe('4')
+    expect(postedComment(call('9'), text('{"id":"9"}'))).toBeUndefined()
+  })
+  it('falls back past an empty structured id and never throws on an odd value', () => {
+    const value = (v: unknown) => ({ isError: false, content: [{ type: 'text', text: '{"id":"5"}' }], value: v })
+    expect(postedComment(comment('ABC-1'), value({ content: [], structuredContent: { id: '' } }))).toBe('5')
+    expect(postedComment(comment('ABC-1'), value({ content: 'oops', structuredContent: 7 }))).toBe('5')
+    expect(postedComment(comment('ABC-1'), { isError: false, content: 'oops' as never, value: 'text' })).toBeUndefined()
+    expect(postedComment(comment('ABC-1'), value(null))).toBe('5')
+  })
 })

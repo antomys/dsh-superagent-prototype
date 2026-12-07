@@ -51,15 +51,23 @@ interface ToolOutcome {
   /** The tool's full value; for an MCP tool its `content` and `structuredContent`, which the text shown to the model may cut short. */
   value?: unknown
 }
-const textOf = (content: readonly { type?: string; text?: string }[] | undefined): string =>
-  (content ?? []).flatMap(block => block.type === 'text' && block.text ? [block.text] : []).join('\n')
 const idIn = (text: string): string | undefined => {
   const start = text.indexOf('{')
   if (start === -1) return undefined
   try {
     const id = (JSON.parse(text.slice(start)) as { id?: unknown }).id
-    return typeof id === 'string' || typeof id === 'number' ? String(id) : undefined
+    return idOf(id)
   } catch { return undefined }
+}
+const idOf = (id: unknown): string | undefined => (typeof id === 'string' && id !== '') || typeof id === 'number' ? String(id) : undefined
+/** The first ID found in a text block of `content`, each block read on its own; `content` of any other shape names none. */
+const idInContent = (content: unknown): string | undefined => {
+  if (!Array.isArray(content)) return undefined
+  for (const block of content as { type?: string; text?: unknown }[]) {
+    const id = block?.type === 'text' && typeof block.text === 'string' ? idIn(block.text) : undefined
+    if (id) return id
+  }
+  return undefined
 }
 
 /**
@@ -68,10 +76,10 @@ const idIn = (text: string): string | undefined => {
  * make it the worker's), or an answer without an ID.
  */
 export function postedComment({ name, arguments: input }: ToolCall, result: ToolOutcome): string | undefined {
-  if (name !== ADD_COMMENT || result.isError || (input as { commentId?: unknown } | null)?.commentId != null) return undefined
-  const value = result.value as { content?: { type?: string; text?: string }[]; structuredContent?: { id?: unknown } } | null | undefined
-  const structured = value?.structuredContent?.id
-  return typeof structured === 'string' || typeof structured === 'number' ? String(structured) : idIn(textOf(value?.content)) ?? idIn(textOf(result.content))
+  const edited = (input as { commentId?: unknown } | null)?.commentId
+  if (name !== ADD_COMMENT || result.isError || edited != null && edited !== '') return undefined
+  const value = result.value as { content?: unknown; structuredContent?: { id?: unknown } | null } | null | undefined
+  return idOf(value?.structuredContent?.id) ?? idInContent(value?.content) ?? idInContent(result.content)
 }
 
 const ScheduledTasksSchema = z.object({
