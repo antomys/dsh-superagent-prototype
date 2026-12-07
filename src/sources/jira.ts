@@ -6,7 +6,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { key, type OutboundMessage, type Trigger } from '../core/index.ts'
-import { KV, record } from '../kv.ts'
+import { family, KV, record } from '../kv.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { ContextMessage, ContextPart, Localized, SourceKind } from './kind.ts'
 import { runAtlassianExport } from './atlassian-export.ts'
