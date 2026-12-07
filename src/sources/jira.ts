@@ -30,8 +30,8 @@ export type JiraConfig = z.infer<typeof JiraConfigSchema>
 /** The issues matching the JQL at the last poll, with how often each came to match; undefined before the first poll. */
 const MATCHING = record<Record<string, { entries: number; present: boolean }>>('jira-matching')
 /** The Jira comment each outbound message became, by message ID, so a retried send does not post twice. */
-/** The instant up to which tickets were already considered for the start date; it moves on every poll, enabled or not. */
-const START_DATE_CURSOR = record<string>('jira-start-date-cursor')
+/** The issue Triggers whose start date was attempted, so a restart retries only one not yet attempted and none twice. */
+const START_DATE_DONE = family<true, [trigger: string]>('jira-start-date:')
 const SENT = family<string, [message: string]>('jira-sent:')
 
 /** Calls one tool of dsh-atlassian-plugin and returns its text; the plugin registers them once it is signed in. */
@@ -223,12 +223,17 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
   }
   const matching = { ...before }
   let started = 0
+  const failures: string[] = []
   for (const issue of issues) {
     if (signal?.aborted) break
     const seen = matching[issue.key]
     if (seen?.present) continue
     const entry = (seen?.entries ?? 0) + 1
-    await ctx.receive(issueTrigger(issue, entry, config))
+    const trigger = issueTrigger(issue, entry, config)
+    await ctx.receive(trigger)
+    // A Trigger the Engine already holds, after a restart, still gets its start date if none was attempted.
+    const failure = await setStartDate(ctx, call, config, issue, trigger)
+    if (failure) failures.push(failure)
     ctx.threads.describe(SOURCE + ':' + issue.key, { label: issue.key + ' ' + (issue.fields.summary ?? ''), url: issueUrl(config, issue.key) })
     matching[issue.key] = { entries: entry, present: true }
     ctx.state.set(MATCHING, matching)
@@ -237,42 +242,30 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
   if (signal?.aborted) return issues.length + ' issues matching; ' + started + ' new; stopped'
   if (complete) for (const [issueKey, seen] of Object.entries(matching)) if (seen.present && !now.has(issueKey)) matching[issueKey] = { ...seen, present: false }
   ctx.state.set(MATCHING, matching)
-  return issues.length + ' issues matching; ' + started + ' new'
+  return issues.length + ' issues matching; ' + started + ' new' + failures.map(line => '; ' + line).join('')
 }
 
 /**
- * Sets the configured start date field, on the issue of each ticket accepted from an issue entering the JQL or resumed by one
- * doing so again since the last poll, to the day of that event in the configured zone, when the field is empty when read (a
- * concurrent edit between the read and the write can be overwritten). The cursor moves on every poll, enabled or not, so
- * enabling the setting never backfills, and a failure is not retried.
- * shortcut: a resume is recognised by its first waiting Trigger only, so one that starts with a comment is missed; fine while an issue's entry is the usual wake.
- * @returns a line per failure; it never throws.
+ * When an issue entered the JQL in status In Progress, sets the start date field to the day of its Trigger in the configured
+ * zone if the field is present and empty when read (an edit between the read and the write can be overwritten). Attempted once
+ * per Trigger, marked after the attempt, success or failure.
+ * @returns a line when it failed; it never throws.
  */
-export async function setStartDates(ctx: SourceContext, call: AtlassianCall, config: JiraConfig, now = new Date()): Promise<string[]> {
-  const since = ctx.state.get(START_DATE_CURSOR) ?? now.toISOString()
-  ctx.state.set(START_DATE_CURSOR, now.toISOString())
+async function setStartDate(ctx: SourceContext, call: AtlassianCall, config: JiraConfig, issue: Issue, trigger: Trigger): Promise<string | undefined> {
   const field = config.startDateField
-  if (!field) return []
-  const after = (at: string) => at > since
-  const events = ctx.tickets.list().filter(ticket => after(ticket.updatedAt)).flatMap(ticket => [
-    ...after(ticket.createdAt) ? [{ at: ticket.createdAt, trigger: ticket.origin.triggerId }] : [],
-    ...ticket.inputs.flatMap(input => input.kind === 'resumed' && after(input.at) ? [{ at: input.at, trigger: input.triggerId }] : [])])
-  const failures: string[] = []
-  for (const event of events) {
-    const trigger = ctx.triggers.get(event.trigger)
-    const issueKey = trigger?.source === SOURCE && trigger.meta.kind === 'issue' ? String(trigger.meta.key ?? '') : ''
-    if (!issueKey) continue
-    try {
-      const cloudId = siteOf(config)
-      const issue = json(await call('getJiraIssue', { cloudId, issueIdOrKey: issueKey, fields: [field] })) as { fields?: Record<string, unknown> }
-      if (!issue.fields || !(field in issue.fields)) throw new Error('the answer has no ' + field + ' field')
-      const value = issue.fields[field]
-      if (value !== null && value !== '') continue
-      const day = new Date(event.at).toLocaleDateString('en-CA', { timeZone: config.startDateTimeZone })
-      await call('editJiraIssue', { cloudId, issueIdOrKey: issueKey, fields: { [field]: day } })
-    } catch (error) { failures.push('start date of ' + issueKey + ' not set: ' + String(error)) }
-  }
-  return failures
+  if (!field || issue.fields.status?.name.toLowerCase() !== 'in progress' || ctx.state.get(START_DATE_DONE(trigger.id))) return undefined
+  try {
+    const cloudId = siteOf(config)
+    const read = json(await call('getJiraIssue', { cloudId, issueIdOrKey: issue.key, fields: [field] })) as { fields?: Record<string, unknown> }
+    if (!read.fields || !(field in read.fields)) throw new Error('the answer has no ' + field + ' field')
+    const value = read.fields[field]
+    if (value === null || value === '') {
+      const day = new Date(trigger.at).toLocaleDateString('en-CA', { timeZone: config.startDateTimeZone })
+      await call('editJiraIssue', { cloudId, issueIdOrKey: issue.key, fields: { [field]: day } })
+    }
+    return undefined
+  } catch (error) { return 'start date of ' + issue.key + ' not set: ' + String(error) }
+  finally { ctx.state.set(START_DATE_DONE(trigger.id), true) }
 }
 
 /** The comment GitLab's Jira integration posts when a commit or merge request names the issue; it posts as a user account. */
@@ -345,9 +338,8 @@ async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSigna
       if (config) {
         const detail = await pollJira(ctx, call, config, signal)
         const comments = await pollComments(ctx, call, config, signal)
-        const dateFailures = await setStartDates(ctx, call, config)
         await runAtlassianExport(ctx, call, config)
-        ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments' + dateFailures.map(line => '; ' + line).join('') + (hook ? '; ' + hook : ''), at: new Date().toISOString() })
+        ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments' + (hook ? '; ' + hook : ''), at: new Date().toISOString() })
       }
       else ctx.report('jira', health('paused', 'sourceOff'))
       failures = 0

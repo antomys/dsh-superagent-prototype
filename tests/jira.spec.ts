@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { atlassianCaller, pollJira, issueTrigger, pollComments, setStartDates } from '../src/sources/jira.ts'
+import { atlassianCaller, pollJira, issueTrigger, pollComments } from '../src/sources/jira.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 
 const config = { site: 'acme.atlassian.net', cloudId: '', jql: 'assignee = currentUser()', pollSeconds: 60, failuresBeforeError: 3, startDateField: '', startDateTimeZone: 'UTC' }
@@ -119,80 +119,64 @@ describe('Jira Source', () => {
   describe('start date', () => {
     const on = { ...config, startDateField: 'customfield_10001', startDateTimeZone: 'America/Toronto' }
     type Calls = [string, Record<string, unknown>][]
-    const trig = (id: string, kind = 'issue') => ({ id, source: 'jira', meta: { key: 'PROJ-1', kind } })
-    const ticket = (id: string, createdAt: string, inputs: unknown[] = [], updatedAt = createdAt) =>
-      ({ id, createdAt, updatedAt, origin: { triggerId: 'a', triggerIds: ['a'] }, inputs })
-    const resumed = (id: string, at: string, triggerId = 'a') => ({ id, kind: 'resumed', triggerId, at })
-    function world(initial: unknown[] = []) {
-      const state = new Map<string, unknown>()
-      const w = { tickets: initial, triggers: {} as Record<string, unknown> }
-      const ctx = { state: { get: (k: string) => state.get(k), set: (k: string, v: unknown) => { if (v === undefined) state.delete(k); else state.set(k, v) }, keys: () => [] },
-        tickets: { list: () => w.tickets }, triggers: { get: (id: string) => w.triggers[id] ?? trig(id) } } as unknown as SourceContext
-      return { ctx, w }
-    }
-    const jira = (fields: Record<string, unknown>, calls: Calls, fail = false) => async (tool: string, args: Record<string, unknown>) => {
+    const entering = (updated: string, status = 'In Progress') => ({ ...issue('PROJ-2'), fields: { ...issue('PROJ-2').fields, updated, status: { name: status } } })
+    /** A Jira whose search shows `issues` and whose getJiraIssue answers `fields`. */
+    const jira = (calls: Calls, fields: Record<string, unknown>, issues: unknown[] = []) => async (tool: string, args: Record<string, unknown>) => {
       calls.push([tool, args])
-      if (fail && tool === 'editJiraIssue') throw new Error('Jira is down')
-      return tool === 'getJiraIssue' ? JSON.stringify({ id: '1', key: 'PROJ-1', fields }) : '{}'
+      if (tool === 'searchJiraIssuesUsingJql') return JSON.stringify({ issues, isLast: true })
+      return tool === 'getJiraIssue' ? JSON.stringify({ id: '1', key: 'PROJ-2', fields }) : '{}'
     }
-    const T0 = new Date('2026-03-10T00:00:00Z')
+    const writes = (calls: Calls) => calls.filter(c => c[0] === 'editJiraIssue').map(c => c[1])
+    async function enter(configured: typeof on, fields: Record<string, unknown>, updated = '2026-03-10T03:59:00Z', status = 'In Progress') {
+      const w = fake(); const calls: Calls = []
+      await pollJira(w.ctx, jira(calls, fields), configured)
+      const detail = await pollJira(w.ctx, jira(calls, fields, [entering(updated, status)]), configured)
+      return { ...w, calls, detail }
+    }
 
-    it('sets the day the ticket was accepted in the configured zone, not today, even across midnight', async () => {
-      const { ctx, w } = world()
-      await setStartDates(ctx, async () => '{}', on, T0)
-      w.tickets = [ticket('t1', '2026-03-10T03:59:00Z')]
-      const calls: Calls = []
-      expect(await setStartDates(ctx, jira({ customfield_10001: null }, calls), on, new Date('2026-03-10T04:30:00Z'))).toEqual([])
-      expect(calls.map(c => c[0])).toEqual(['getJiraIssue', 'editJiraIssue'])
-      expect(calls[1]![1]).toMatchObject({ issueIdOrKey: 'PROJ-1', fields: { customfield_10001: '2026-03-09' } })
-      const utc = world(); await setStartDates(utc.ctx, async () => '{}', on, T0)
-      utc.w.tickets = [ticket('t1', '2026-03-10T03:59:00Z')]
-      const other: Calls = []
-      await setStartDates(utc.ctx, jira({ customfield_10001: null }, other), { ...on, startDateTimeZone: 'UTC' }, new Date('2026-03-10T04:30:00Z'))
-      expect(other[1]![1]).toMatchObject({ fields: { customfield_10001: '2026-03-10' } })
+    it('sets the day the issue entered In Progress in the configured zone when the field is empty', async () => {
+      const { calls } = await enter(on, { customfield_10001: null })
+      expect(writes(calls)).toEqual([expect.objectContaining({ issueIdOrKey: 'PROJ-2', fields: { customfield_10001: '2026-03-09' } })])
+      expect(calls.find(c => c[0] === 'getJiraIssue')![1]).toMatchObject({ fields: ['customfield_10001'] })
+      expect(writes((await enter({ ...on, startDateTimeZone: 'UTC' }, { customfield_10001: null })).calls)[0]).toMatchObject({ fields: { customfield_10001: '2026-03-10' } })
     })
-    it('leaves an existing date and writes nothing when the answer lacks the field', async () => {
-      const { ctx, w } = world()
-      await setStartDates(ctx, async () => '{}', on, T0)
-      w.tickets = [ticket('t1', '2026-03-10T01:00:00Z'), ticket('t2', '2026-03-10T01:00:00Z')]
-      const calls: Calls = []
-      expect(await setStartDates(ctx, jira({ customfield_10001: '2026-01-05' }, calls), { ...on, startDateField: 'customfield_10001' }, new Date('2026-03-10T02:00:00Z'))).toEqual([])
-      expect(calls.map(c => c[0])).toEqual(['getJiraIssue', 'getJiraIssue'])
-      const missing = world(); await setStartDates(missing.ctx, async () => '{}', on, T0)
-      missing.w.tickets = [ticket('t1', '2026-03-10T01:00:00Z')]
-      const none: Calls = []
-      expect(await setStartDates(missing.ctx, jira({}, none), on, new Date('2026-03-10T02:00:00Z'))).toEqual([expect.stringContaining('PROJ-1')])
-      expect(none.map(c => c[0])).toEqual(['getJiraIssue'])
+    it('keeps an existing date, writes nothing for another status, and reports an answer without the field', async () => {
+      expect(writes((await enter(on, { customfield_10001: '2026-01-05' })).calls)).toEqual([])
+      expect(writes((await enter(on, { customfield_10001: null }, undefined, 'To Do')).calls)).toEqual([])
+      const missing = await enter(on, {})
+      expect(writes(missing.calls)).toEqual([])
+      expect(missing.detail).toMatch(/start date of PROJ-2 not set/)
     })
-    it('resumes an ended ticket on the first enabled poll, using the resume time', async () => {
-      const { ctx, w } = world([ticket('t1', '2026-03-01T12:00:00Z')])
-      await setStartDates(ctx, async () => '{}', config, T0) // disabled polls still advance the cursor
-      w.tickets = [ticket('t1', '2026-03-01T12:00:00Z', [resumed('i1', '2026-03-10T01:00:00Z'), resumed('i0', '2026-03-02T01:00:00Z'), resumed('ic', '2026-03-10T01:30:00Z', 'c')], '2026-03-10T01:30:00Z')]
-      w.triggers.c = trig('c', 'comment')
-      const calls: Calls = []
-      await setStartDates(ctx, jira({ customfield_10001: null }, calls), on, new Date('2026-03-10T05:00:00Z'))
-      expect(calls.map(c => c[0])).toEqual(['getJiraIssue', 'editJiraIssue'])
-      expect(calls[1]![1]).toMatchObject({ fields: { customfield_10001: '2026-03-09' } })
+    it('does nothing unless configured', async () => {
+      const { calls, received } = await enter(config, { customfield_10001: null })
+      expect(received).toHaveLength(1)
+      expect(calls.map(c => c[0])).not.toContain('getJiraIssue')
     })
-    it('does nothing when not configured, and never rescans idle history or repeats on later polls', async () => {
-      const { ctx, w } = world()
-      const calls: Calls = []
-      await setStartDates(ctx, jira({}, calls), config, T0)
-      const idle = { id: 'old', createdAt: '2026-03-01T00:00:00Z', updatedAt: '2026-03-01T00:00:00Z', origin: { triggerId: 'a' }, get inputs(): never { throw new Error('history was walked') } }
-      w.tickets = [idle, ticket('t1', '2026-03-10T01:00:00Z')]
-      await setStartDates(ctx, jira({ customfield_10001: null }, calls), on, new Date('2026-03-10T02:00:00Z'))
-      expect(calls.map(c => c[0])).toEqual(['getJiraIssue', 'editJiraIssue'])
-      await setStartDates(ctx, jira({ customfield_10001: null }, calls), on, new Date('2026-03-10T02:01:00Z'))
-      expect(calls).toHaveLength(2)
+    it('retries after a restart only when the attempt was not made, and never repeats', async () => {
+      const w = fake(); const calls: Calls = []
+      await pollJira(w.ctx, jira(calls, {}), on)
+      // A restart between the Trigger and the write: the Engine already has the Trigger, and no marker was written.
+      const stored = { ...w.ctx, receive: async () => 'duplicate' } as unknown as typeof w.ctx
+      const found = jira(calls, { customfield_10001: null }, [entering('2026-03-10T15:00:00Z')])
+      await pollJira(stored, found, on)
+      expect(writes(calls)).toHaveLength(1)
+      // Another restart, this time after the write: the matching record is lost again, the marker is not.
+      ;(w.ctx.state as { set(k: string, v: unknown): void }).set('jira-matching', {})
+      await pollJira(stored, found, on)
+      expect(writes(calls)).toHaveLength(1)
     })
-    it('reports a failure without throwing and does not retry it', async () => {
-      const { ctx, w } = world()
-      await setStartDates(ctx, async () => '{}', on, T0)
-      w.tickets = [ticket('t1', '2026-03-10T01:00:00Z')]
-      const calls: Calls = []
-      expect(await setStartDates(ctx, jira({ customfield_10001: null }, calls, true), on, new Date('2026-03-10T02:00:00Z'))).toEqual([expect.stringContaining('PROJ-1')])
-      await setStartDates(ctx, jira({ customfield_10001: null }, calls, true), on, new Date('2026-03-10T02:01:00Z'))
-      expect(calls).toHaveLength(2)
+    it('logs a failed write, does not block the Trigger and does not retry it', async () => {
+      const w = fake(); const calls: Calls = []
+      const failing = (issues: unknown[]) => async (tool: string, args: Record<string, unknown>) => {
+        if (tool === 'editJiraIssue') { calls.push([tool, args]); throw new Error('Jira is down') }
+        return jira(calls, { customfield_10001: null }, issues)(tool, args)
+      }
+      await pollJira(w.ctx, failing([]), on)
+      expect(await pollJira(w.ctx, failing([entering('2026-03-10T15:00:00Z')]), on)).toMatch(/start date of PROJ-2 not set: .*Jira is down/)
+      expect(w.received).toHaveLength(1)
+      await pollJira(w.ctx, failing([]), on)
+      await pollJira(w.ctx, failing([entering('2026-03-10T15:00:00Z')]), on)
+      expect(writes(calls)).toHaveLength(2)
     })
   })
 })
