@@ -44,8 +44,8 @@ export interface SessionsHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
-/** What a worker and its subagents work under: the ticket, and the MCP servers whose tools they may use, as read when the worker started. */
-interface WorkScope { ticketId: string; servers: string[] }
+/** What a worker and its subagents work under: the ticket, and the MCP servers whose tools they may use, as read when the worker started, and the work tools it had then (`base`). */
+interface WorkScope { ticketId: string; servers: string[]; base?: string[] }
 interface SessionBinding { disposers: (() => void)[]; scope?: Context; work?: WorkScope; skills?: { revision: number; dispose: () => void }; subagent?: true }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
@@ -350,31 +350,37 @@ export class Sessions {
    * (see the executor). Read inherited tools through the parent scope, which includes the preset's tools. The global view
    * misses preset tools; the agent's own view also includes local tools such as subagent, which restrict refuses to name.
    */
-  private workOnly(agent: Agent, { ticketId, servers }: WorkScope): (() => void)[] {
+  private workOnly(agent: Agent, work: WorkScope): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const prefixes = servers.map(server => `mcp__${server}__`)
-    // The remainder after the prefix has no `__`, so a server named like `<listed>__x` is not taken for the listed one.
-    const names = () => {
-      const mcp = prefixes.length ? agent.ctx.tools.schemas(parent).map(tool => tool.name)
-        .filter(name => prefixes.some(prefix => name.startsWith(prefix) && !name.slice(prefix.length).includes('__'))) : []
-      return [...WORK_TOOLS, ...mcp].filter(name => agent.ctx.tools.get(name, parent))
-    }
+    const known = (name: string) => agent.ctx.tools.get(name, parent)
+    // The work tools of the worker's start: a tool the profile registers later is not one of them.
+    const base = (work.base ??= WORK_TOOLS.filter(known)).filter(known)
+    // Public MCP names are never parsed by DSH and carry no owner, so a tool belongs to the longest server name that prefixes it:
+    // a listed server does not get the tools of an existing server whose name extends its own.
+    const all = [...new Set([...work.servers, ...((this.ctx.get('mcpManager') as { list?: () => { name: string }[] } | undefined)?.list?.() ?? []).map(server => server.name)])]
+    const owner = (name: string) => all.filter(server => name.startsWith(`mcp__${server}__`)).sort((a, b) => b.length - a.length)[0]
+    const names = () => [...base, ...(work.servers.length ? agent.ctx.tools.schemas(parent).map(tool => tool.name).filter(name => work.servers.includes(owner(name)!)) : [])]
     let allow = names()
     let lift = agent.ctx.tools.restrict({ allow })
     let busy = false
-    // A server may connect after the worker started: renew the restriction when the registry changes (lifting it changes it too).
+    // A server may connect after the worker started: renew the restriction when the registry changes (lifting one changes it too).
+    // The new restriction goes in first, so the worker is never unrestricted; DSH intersects them, and the old one is then lifted.
     const renew = () => {
       if (busy) return
       busy = true
       try {
         const next = names()
-        if (next.join() !== allow.join()) { lift(); lift = agent.ctx.tools.restrict({ allow: next }); allow = next }
-      } finally { busy = false }
+        if (next.join() !== allow.join()) {
+          const old = lift
+          lift = agent.ctx.tools.restrict({ allow: next }); allow = next
+          old()
+        }
+      } catch (error) { this.ctx.logger.warn('dsh-superagent could not renew a worker\'s tools: %s', String(error)) } finally { busy = false }
     }
-    const stop = prefixes.length ? agent.ctx.on('tools/change', renew) : () => {}
+    const stop = work.servers.length ? agent.ctx.on('tools/change', renew) : () => {}
     return [() => { stop(); lift() }, agent.ctx.tools.guard(execution => {
-      const current = store.tickets.get(ticketId)
+      const current = store.tickets.get(work.ticketId)
       if (!current || !liveTicket(current)) return 'Ticket ended; new work needs a new authorized ticket'
       const jira = store.settings().sources.jira?.config as { cloudId?: string; site?: string } | undefined
       return foreignIssue(current, execution, jira?.cloudId || jira?.site || '')

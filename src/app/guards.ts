@@ -74,13 +74,10 @@ export function scheduleModel({ name, arguments: input }: ToolCall, defaults: Sc
 const BrowserToolsSchema = z.object({ servers: z.array(z.string().min(1)) }).strict()
 const BROWSER_TOOLS_ENV = 'DSH_SUPERAGENT_BROWSER_TOOLS'
 
-/**
- * The MCP servers whose tools workers may use, from `browser-tools.json` (`{"servers": ["name", ...]}`); none when there is no file or
- * it is not valid. A name containing `__` is dropped: tool names carry no owner, so `mcp__a__b__c` could belong to server `a` or `a__b`.
- */
+/** The MCP servers whose tools workers may use, from `browser-tools.json` (`{"servers": ["name", ...]}`); none when there is no file or it is not valid. */
 export function workerMcpServers(path = configPath('browser-tools.json', BROWSER_TOOLS_ENV)): string[] {
   try {
     const raw = readJson(path)
-    return raw === undefined ? [] : BrowserToolsSchema.parse(raw).servers.filter(server => !server.includes('__'))
+    return raw === undefined ? [] : BrowserToolsSchema.parse(raw).servers
   } catch { return [] }
 }
