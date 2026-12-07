@@ -164,7 +164,7 @@ beforeEach(async () => {
   restricts = new Map()
   lateTools = []
   onlyFor = {}
-  mcpServers = ['playwright', 'playwright-sbg2', 'playwright-x', 'other']
+  mcpServers = ['playwright', 'playwright-2', 'playwright-x', 'other']
   restrictLog = []
   deliveries = vi.fn()
   controller = {
@@ -174,7 +174,7 @@ beforeEach(async () => {
       const preset = {}
       const base = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
-        'mcp__playwright__browser_navigate', 'mcp__playwright-sbg2__browser_click', 'mcp__playwright-x__other', 'mcp__other__tool']
+        'mcp__playwright__browser_navigate', 'mcp__playwright-2__browser_click', 'mcp__playwright-x__other', 'mcp__other__tool']
       const inheritedNow = () => [...base, ...lateTools, ...onlyFor[sessionId] ?? []]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
@@ -185,7 +185,7 @@ beforeEach(async () => {
           const own = scope === agents.get(sessionId)
           return (scope === preset || own) && inheritedNow().includes(name) || own && name === 'subagent' ? { name } : undefined
         },
-        schemas: (scope?: object) => scope === preset ? inheritedNow().map(name => ({ name })) : [],
+        definitions: (scope?: object) => scope === preset ? inheritedNow().map(name => ({ name })) : [],
         restrict: vi.fn((rule: { allow: string[] }) => {
           if (rule.allow.some(name => !inheritedNow().includes(name))) throw new Error('Restriction names a non-inherited tool')
           if (rule.allow.includes('mcp__playwright__boom')) throw new Error('registration failed')
@@ -1589,7 +1589,7 @@ describe('browser MCP tools for workers', () => {
     process.env.DSH_SUPERAGENT_BROWSER_TOOLS = file
   }
   const BASE = ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill']
-  const BROWSER = ['mcp__playwright__browser_navigate', 'mcp__playwright-sbg2__browser_click']
+  const BROWSER = ['mcp__playwright__browser_navigate', 'mcp__playwright-2__browser_click']
   const subagentOf = async (id: string, parent: string) => {
     await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: id })
     const agent = agents.get(id)! as unknown as { session: { header: { parentSession?: string } } }
@@ -1597,7 +1597,7 @@ describe('browser MCP tools for workers', () => {
     await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent } as never)
   }
   it('lets a worker and its subagent use every tool of a configured server, and no other MCP tool', async () => {
-    browserConfig('{"servers":["playwright","playwright-sbg2"]}')
+    browserConfig('{"servers":["playwright","playwright-2"]}')
     const { sessionId } = await acceptedTicket()
     await subagentOf('child-1', sessionId)
     expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...BROWSER] }])
@@ -1673,7 +1673,7 @@ describe('browser MCP tools for workers', () => {
   it('gives later children the servers the worker started with, not a server added to the file since', async () => {
     browserConfig('{"servers":["playwright"]}')
     const { sessionId } = await acceptedTicket()
-    browserConfig('{"servers":["playwright","playwright-sbg2"]}')
+    browserConfig('{"servers":["playwright","playwright-2"]}')
     await subagentOf('child-1', sessionId)
     expect(restricts.get('child-1')).toEqual([{ allow: [...BASE, ...PLAYWRIGHT] }])
   })

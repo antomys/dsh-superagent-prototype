@@ -40,12 +40,13 @@ export interface SessionsHost {
   tools(agent: Agent, ticket?: Ticket): Tool[]
 }
 
-/**
- * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
- * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
- */
 /** What a worker and its subagents work under: the ticket, and the MCP servers whose tools they may use, as read when the worker started. */
 interface WorkScope { ticketId: string; servers: string[] }
+/**
+ * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
+ * its skills are registered in, and the skills of one prompt revision; its work scope, when it is a worker or a worker's
+ * subagent, whose binding then holds only its tool limits.
+ */
 interface SessionBinding { disposers: (() => void)[]; scope?: Context; work?: WorkScope; skills?: { revision: number; dispose: () => void }; subagent?: true }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
@@ -353,17 +354,21 @@ export class Sessions {
   private workOnly(agent: Agent, work: WorkScope): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
-    const known = (name: string) => agent.ctx.tools.get(name, parent)
     // This agent's own work tools at its start, by its own preset: a tool the profile registers later is never added.
-    const start = WORK_TOOLS.filter(known)
+    const start = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
+    // `definitions` lists the visible tools without copying their schemas, which `schemas` does on every call.
+    const visibleNames = () => (agent.ctx.tools as unknown as { definitions(scope: unknown): readonly { name: string }[] }).definitions(parent).map(tool => tool.name)
     // Public MCP names are never parsed by DSH and carry no owner, so a tool belongs to the longest name of a server that exists
     // now (read at each computation, as servers come and go) prefixing it: a listed server does not get the tools of another
     // whose name extends its own.
-    const owner = (name: string) => {
+    const names = () => {
+      if (!work.servers.length) return start
+      const visible = visibleNames(), seen = new Set(visible)
       const existing = ((this.ctx.get('mcpManager') as { list?: () => { name: string }[] } | undefined)?.list?.() ?? []).map(server => server.name)
-      return [...new Set([...work.servers, ...existing])].filter(server => name.startsWith(`mcp__${server}__`)).sort((a, b) => b.length - a.length)[0]
+      const ranked = [...new Set([...work.servers, ...existing])].sort((a, b) => b.length - a.length)
+      const owner = (name: string) => ranked.find(server => name.startsWith(`mcp__${server}__`))
+      return [...start.filter(name => seen.has(name)), ...visible.filter(name => work.servers.includes(owner(name)!))]
     }
-    const names = () => [...start.filter(known), ...(work.servers.length ? agent.ctx.tools.schemas(parent).map(tool => tool.name).filter(name => work.servers.includes(owner(name)!)) : [])]
     let allow = names()
     let lift = agent.ctx.tools.restrict({ allow })
     let busy = false
