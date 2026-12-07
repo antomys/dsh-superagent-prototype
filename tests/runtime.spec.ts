@@ -1712,6 +1712,13 @@ it('gives a worker the antigravity_delegate tool when the profile has it', async
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill', 'antigravity_delegate'] }])
 })
 
+it('gives a worker the Gemini subagent tools when the profile has them', async () => {
+  lateTools.push('antigravity_delegate', 'gemini_neon', 'gemini_hydrogen')
+  const { sessionId } = await acceptedTicket()
+  expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill',
+    'antigravity_delegate', 'gemini_neon', 'gemini_hydrogen'] }])
+})
+
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
   const { sessionId } = await acceptedTicket()
   await runtime.idle()

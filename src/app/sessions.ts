@@ -81,13 +81,14 @@ const WRITE_ATLASSIAN_TOOLS = ['createConfluencePage', 'updateConfluencePage', '
 const READ_GITLAB_TOOLS = ['gitlab_read', 'gitlab_get_merge_request', 'gitlab_get_job_log', 'gitlab_list_merge_requests']
 /**
  * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list and
- * subagents, `antigravity_delegate` when the profile has it, and the tools of the MCP servers in `browser-tools.json`. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
+ * subagents, `antigravity_delegate` and the Gemini subagent tools `gemini_neon` and `gemini_hydrogen` (Antigravity CLI over ACP)
+ * when the profile has them, and the tools of the MCP servers in `browser-tools.json`. It gets no other tool the profile has, whenever it was registered: none that asks or shows a person something,
  * changes the profile, schedules work or starts goals outside the worker slots, the pause and a person's hold, starts or
  * messages other Sessions, or edits documents.
  */
 const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash', 'pwsh', 'job_output', 'job_list', 'job_kill', 'web_search',
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent',
-  'antigravity_delegate', ...READ_ATLASSIAN_TOOLS, ...WRITE_ATLASSIAN_TOOLS, ...READ_GITLAB_TOOLS]
+  'antigravity_delegate', 'gemini_neon', 'gemini_hydrogen', ...READ_ATLASSIAN_TOOLS, ...WRITE_ATLASSIAN_TOOLS, ...READ_GITLAB_TOOLS]
 /**
  * The DSH tools the main Session works with: skills, reading, the shell and its jobs, delegation to subagents and schedules
  * (operator choice, see cordis.patch.yml), and the read-only Atlassian and GitLab tools. `wait_agent` is left out: what the
