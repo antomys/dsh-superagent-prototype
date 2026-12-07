@@ -314,7 +314,7 @@ export function healthTrigger(project: string, mr: MergeRequestDetail, problems:
     'Standing order from the operator: fix what blocks your merge requests without waiting to be asked. Rebase onto the ' +
     'target branch and resolve conflicts; read every unresolved thread, fix what is actionable or reply with the reason, and ' +
     'resolve it; fix a failed pipeline, or rerun it when the failure is unrelated and say so. Then confirm GitLab shows the merge ' +
-    'request mergeable and report. Never merge, approve or enable auto-merge. If this merge request is not yours to fix, say why ' +
+    'request mergeable and report. Merge only under your merge criteria; never approve. If this merge request is not yours to fix, say why ' +
     'and do nothing.'
   return { id: key('gitlab-health', thread, problems.join('|'), mr.sha ?? ''), source: SOURCE,
     threads: [{ source: SOURCE, id: thread }], actor: { source: SOURCE, id: 'mr-watch' }, human: true, at, text, url: mr.web_url,

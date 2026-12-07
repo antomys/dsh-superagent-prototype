@@ -626,7 +626,8 @@ describe('GitLab merge request tracking', () => {
       const t0 = Date.now() + HEALTH_EVERY_MS
       expect(await checkMergeRequests(h.ctx, gitlab, undefined, t0)).toBe(1)
       expect(h.received).toMatchObject([{ human: true, actor: { id: 'mr-watch' }, meta: { kind: 'health', problems: ['it conflicts with main'] } }])
-      expect(h.received[0]!.text).toContain('Never merge')
+      expect(h.received[0]!.text).toContain('Merge only under your merge criteria; never approve.')
+      expect(h.received[0]!.text).not.toContain('Never merge')
       expect(await checkMergeRequests(h.ctx, gitlab, undefined, t0 + 1)).toBe(0)
       expect(await checkMergeRequests(h.ctx, gitlab, undefined, t0 + HEALTH_EVERY_MS)).toBe(0)
       h.detail(5, detail({ has_conflicts: true, sha: 'bbb' }))
