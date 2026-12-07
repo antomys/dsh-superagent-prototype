@@ -805,7 +805,7 @@ describe('what a worker read', () => {
     expect(copies()).toHaveLength(2)
     expect(copies()[1]![0].id).toBe(copies()[0]![0].id)
     expect(agent.status).toBe('running')
-    expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments).toHaveLength(1)
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments).toHaveLength(2)
   })
   it('wakes the worker after a restart between merge inbox persistence and ticket acknowledgement', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
@@ -828,8 +828,31 @@ describe('what a worker read', () => {
     expect(agent.status).toBe('running')
     expect(copies()).toHaveLength(2)
     expect(copies()[1]![0].id).toBe(copies()[0]![0].id)
-    expect(ticket().assignments).toHaveLength(1)
+    expect(ticket().assignments).toHaveLength(2)
     expect(ticket().undelivered).toEqual([])
+  })
+  it('keeps an unread merge pending when restart preserves a blocked assignment', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
+    const pr = { source: 'github', id: '7' }
+    const agent = h.agents.get(one.sessionId)!
+    const copies = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('github:7 was merged'))
+    h.runtime.engine.bindThread(one.ticket.id, pr, true)
+    h.runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
+    await h.runtime.idle()
+    expect(copies()).toHaveLength(1)
+    await later()
+    h.runtime.engine.report(one.ticket.id, { state: 'blocked', summary: 'Waiting on a person' })
+    agent.inbox.remove(copies()[0]![0].id)
+    h.runtime.executor.resume(); await h.runtime.idle()
+    expect(agent.status).toBe('idle')
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments).toHaveLength(1)
+    expect(copies()).toHaveLength(1)
+
+    await later()
+    h.runtime.receive(feishu('2', 'Continue', { mentions: [], root_id: 'om_1' }))
+    await h.runtime.idle()
+    expect(copies()).toHaveLength(2)
+    expect(copies()[1]![0].id).toBe(copies()[0]![0].id)
   })
   it('counts a message that woke a ticket as read by a later dropped report once a step of its worker took it', async () => {
     const { one, thanks } = await completed()

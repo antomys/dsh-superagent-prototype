@@ -1,7 +1,7 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { isMergeInput, latestAssignment, liveTicket, runningAssignment, tracksInputRead, waitsForPerson } from './model.ts'
+import { busySinceReport, isMergeInput, latestAssignment, liveTicket, runningAssignment, tracksInputRead, unreadMergeIds, waitsForPerson } from './model.ts'
 import type { ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -85,20 +85,19 @@ export class Assignments extends EnginePart {
     this.repo.tickets.save(ticket)
   }
   /**
-   * Handles a running assignment interrupted by a host restart: restarts it with a recovery note unless its latest report is
-   * `waiting`, `ready`, `blocked`, or `failed` and no input was delivered after that report, in which case it keeps its
-   * session and flushes any waiting undelivered inputs.
+   * Restarts busy or unreported work with a recovery note, including a runnable worker with an unread merge. A settled
+   * worker that needs a person keeps its Assignment and its unread merge waits in the delivery queue.
    */
   interrupted(ticketId: string, assignmentId: string): void {
     const ticket = this.running(ticketId, assignmentId)
     const running = ticket && runningAssignment(ticket)
     if (!ticket || !running) return
-    const report = running.report
-    const busy = running.workingOnInput || (!!running.deliveredAt && !!report && running.deliveredAt >= report.at)
-    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
-    if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
+    const report = running.report, unread = unreadMergeIds(ticket, running)
+    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busySinceReport(running)
+    if (!settled || (unread.length && !waitsForPerson(ticket))) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
     else {
-      if (this.tickets.requeueUntaken(ticket, running, true)) this.repo.tickets.save(ticket)
+      const missing = unread.filter(id => !ticket.undelivered.includes(id))
+      if (missing.length) { ticket.undelivered.unshift(...missing); this.repo.tickets.save(ticket) }
       if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
     }
   }

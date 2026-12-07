@@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { isMergeInput, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, tracksInputRead, waitsForPerson } from '../core/index.ts'
+import { busySinceReport, isMergeInput, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, tracksInputRead, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -342,15 +342,7 @@ export class DshExecutor implements Executor {
     const message = inputMessage(input, trigger)
     if (message === undefined) return
     const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
-    const sessionId = workerSessionId(ticket.id)
-    await this.host.sessions.prompt(sessionId, input.id, text, 'steer', () => {
-      live()
-      // Re-steer an idle worker's unread inbox copy, even if the restart interrupted its ticket acknowledgement.
-      if (isMergeInput(input) && input.readAt == null) {
-        const agent = this.host.context.agents.get(sessionId as SessionId)
-        if (agent?.status === 'idle') agent.inbox.remove(this.host.sessions.promptedId(input.id))
-      }
-    })
+    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
@@ -624,9 +616,8 @@ export class DshExecutor implements Executor {
     // A worker whose last word was its result, a question for a person, or a blocked or failed report handed off to a person;
     // an Input delivered after its result or question is new work.
     const handedOff = (stored: Ticket) => {
-      const assignment = runningAssignment(stored), report = assignment?.report
-      const since = assignment?.workingOnInput || (!!assignment?.deliveredAt && !!report && assignment.deliveredAt >= report.at)
-      return ((report?.state === 'ready' || !!stored.attention) && !since) || waitsForPerson(stored)
+      const assignment = runningAssignment(stored)
+      return ((assignment?.report?.state === 'ready' || !!stored.attention) && !busySinceReport(assignment)) || waitsForPerson(stored)
     }
     const before = live()
     if (!before || this.host.closing()) return

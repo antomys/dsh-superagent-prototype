@@ -101,7 +101,7 @@ A Ticket cannot end on a pull-request close while any pull request it opened rem
 
 A verified merge can end the Ticket only if its latest Report is `ready` for the current work. A replacement Assignment without a Report, an active turn that has taken new input (including a direct request), or an unread merge Input means the Ticket still has work. If the Ticket stays open, its Executor receives the merge as an Input. The Input waits while the worker is blocked or failed and is replayed after restart if no step read it. An unmerged close does not need a `ready` Report, but both kinds of close still defer to unfinished resumed or taken-up work. A later `ready` or `dropped` Report can end the Ticket with the recorded outcome once the pull-request rule is met.
 
-Chat Channels receive the final pull-request notice when the Ticket ends, not when a merge leaves it open to finish work. GitHub already displays the outcome on the pull request itself. Removing a Ticket's Subscription to a pull request also stops it following that pull request.
+For GitHub pull requests only, Chat Channels receive the final notice when the Ticket ends, not when a merge leaves it open to finish work. GitHub already displays the outcome on the pull request itself. Removing a Ticket's Subscription to a pull request also stops it following that pull request.
 
 "Awaiting review" therefore means a `ready` Report with a pull request.
 

@@ -21,7 +21,7 @@ Ordinary progress remains internal.
 Do not substitute a GitHub comment for the IM delivery of an IM-origin ticket's result, wait for merge, or investigate technical details yourself.
 Do not repeat a previously communicated milestone merely because another report or CI notification arrived.
 
-When the ticket ends as merged or closed, the host queues a brief notice to its IM threads; if a merge leaves work running, the notice waits for the ticket to end. On GitHub, the PR already shows its state, as do the issues and PRs it references.
+Only GitHub PRs get a terminal IM notice, sent when the ticket ends. GitHub already shows the outcome on the PR and linked threads.
 Do not send a second terminal notification.
 Do not dispatch a worker for the merge notice.
 A prior PR-submission notice is not a merge announcement.

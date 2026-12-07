@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { isMergeInput, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, tracksInputRead, waitsForPerson } from './model.ts'
+import { isMergeInput, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, tracksInputRead, unreadMergeIds, waitsForPerson } from './model.ts'
 import type { WorkerModel } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
@@ -89,7 +89,8 @@ export class Tickets extends EnginePart {
       const unfinished = this.unfinished(ticket, at, outcome === 'merged' || done?.outcome === 'merged')
       if (outcome === 'merged' && (!done || unfinished)) {
         this.addInput(ticket, { id: key('input', ticket.id, 'merged', closed, at), kind: 'note', verifiedMerge: true,
-          text: `Pull request ${closed} was merged. Continue any remaining ticket work and report its status.`, at: this.now() })
+          text: `Pull request ${closed} was merged. Finish any remaining post-merge work, then call orchestrator_report with state ready (or dropped if there is nothing to do). The ticket stays open until you report.`,
+          at: this.now() })
       }
       if (!done || unfinished) continue
       // Work resumed after the close and finished ends now.
@@ -338,13 +339,12 @@ export class Tickets extends EnginePart {
   }
   /**
    * Queue tracked Inputs that no step took: cancelling a step may have dropped the messages it claimed. A replacement
-   * Assignment removes any copies still waiting in the Session; a kept Assignment only rechecks merge notes, by stable ID.
+   * Assignment removes any old copies still waiting in the Session before it starts.
    */
-  requeueUntaken(ticket: Ticket, interrupted: Assignment, onlyMerges = false): boolean {
+  private requeueUntaken(ticket: Ticket, interrupted: Assignment): void {
     const untaken = ticket.inputs.filter(input => tracksInputRead(input) && input.readAt === null && input.deliveredTo === interrupted.id
-      && (!onlyMerges || isMergeInput(input)) && !ticket.undelivered.includes(input.id))
+      && !ticket.undelivered.includes(input.id))
     ticket.undelivered.unshift(...untaken.map(input => input.id))
-    return untaken.length > 0
   }
   /**
    * End a ticket with its outcome. `at` records when the ending fact happened, such as a PR merge, and `reason` says
@@ -378,13 +378,9 @@ export class Tickets extends EnginePart {
    * Inputs since that report.
    */
   private unfinished(ticket: Ticket, at: string, requireReady: boolean): boolean {
-    if (requireReady) {
-      const running = runningAssignment(ticket)
-      if (latestReport(ticket)?.state !== 'ready'
-        || ticket.assignments.some(assignment => assignment.state !== 'ended' && (!assignment.report || assignment.workingOnInput))
-        || ticket.inputs.some(input => isMergeInput(input) && !input.readAt
-          && (ticket.undelivered.includes(input.id) || (!!running && input.deliveredTo === running.id)))) return true
-    }
+    if (requireReady && (latestReport(ticket)?.state !== 'ready'
+      || ticket.assignments.some(assignment => assignment.state !== 'ended' && (!assignment.report || assignment.workingOnInput))
+      || unreadMergeIds(ticket, runningAssignment(ticket)).length > 0)) return true
     const until = readUntil(ticket, false)
     const taken = this.triggersOf(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger' && !readBefore(input, until) ? [input.id] : []))
       .some(trigger => this.owners(trigger).includes(ticket.id) && this.takenUp(ticket, trigger))

@@ -234,6 +234,10 @@ export interface Assignment {
   idleAt?: string
 }
 
+/** Whether work arrived or began after the Assignment's last report. */
+export const busySinceReport = (assignment?: Assignment): boolean =>
+  !!(assignment?.workingOnInput || (assignment?.deliveredAt && assignment.report && assignment.deliveredAt >= assignment.report.at))
+
 interface InputRead {
   /** When the worker's Session took the message into a step; `null` while it waits in the Session. */
   readAt?: string | null
@@ -332,6 +336,10 @@ export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.en
 /** How a ticket ended. */
 export const ticketOutcome = (ticket: Pick<Ticket, 'ended'>): TicketOutcome | undefined => ticket.ended?.outcome
 export const runningAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.find(assignment => assignment.state === 'running')
+/** Unread merges waiting in the delivery queue or the current Assignment's inbox. */
+export const unreadMergeIds = (ticket: Ticket, assignment?: Assignment): string[] => ticket.inputs.flatMap(input =>
+  isMergeInput(input) && input.readAt == null && (ticket.undelivered.includes(input.id) || (!!assignment && input.deliveredTo === assignment.id))
+    ? [input.id] : [])
 /**
  * Whether a Trigger reached a ticket: it started the ticket, came to it as an Input, or is on a Thread the ticket subscribes
  * to; with `context` false, not a Thread the ticket follows only for context, where its worker may read but not write.

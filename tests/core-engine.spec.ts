@@ -1384,7 +1384,7 @@ describe('verified PR merges', () => {
     expect(ticket.ended).toBeUndefined()
     expect(runningAssignment(ticket)).toBeDefined()
     expect(h.executor.stop).not.toHaveBeenCalled()
-    expect(ticket.inputs).toEqual([expect.objectContaining({ text: expect.stringMatching(/pr-9.*merged/i) })])
+    expect(ticket.inputs).toEqual([expect.objectContaining({ text: expect.stringMatching(/pr-9.*merged.*orchestrator_report.*ready.*dropped.*stays open/i) })])
     expect(h.delivered).toEqual([[ticketId, ticket.inputs[0]!.id]])
     expect(h.repo.threads.get('gh:pr-9')?.subscriptions).toEqual([ticketId])
     h.tick(1)
