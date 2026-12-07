@@ -49,6 +49,7 @@ let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
 let lateTools: string[]
 let mcpServers: string[]
+let onlyFor: Record<string, string[]>
 let restrictLog: string[]
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
@@ -162,6 +163,7 @@ beforeEach(async () => {
   guards = new Map()
   restricts = new Map()
   lateTools = []
+  onlyFor = {}
   mcpServers = ['playwright', 'playwright-sbg2', 'playwright-x', 'other']
   restrictLog = []
   deliveries = vi.fn()
@@ -173,7 +175,7 @@ beforeEach(async () => {
       const base = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
         'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
         'mcp__playwright__browser_navigate', 'mcp__playwright-sbg2__browser_click', 'mcp__playwright-x__other', 'mcp__other__tool']
-      const inheritedNow = () => [...base, ...lateTools]
+      const inheritedNow = () => [...base, ...lateTools, ...onlyFor[sessionId] ?? []]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -1633,10 +1635,33 @@ describe('browser MCP tools for workers', () => {
     restrictLog.length = 0
     emitChange(sessionId)
     expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
-    // The new restriction is in place before the old is lifted, and a later child gets no late tool of the base either.
+    // The new restriction is in place before the old is lifted; a later child takes the work tools its own preset has at its start.
     expect(restrictLog).toEqual(['restrict', 'lift'])
     await subagentOf('child-1', sessionId)
-    expect(restricts.get('child-1')).toEqual([{ allow: [...BASE, ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
+    expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'web_fetch', 'skill', ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
+  })
+  it('attributes a tool by the servers that exist when the registry changes', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    mcpServers.push('playwright__admin')
+    lateTools.push('mcp__playwright__admin__click')
+    emitChange(sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT] }])
+  })
+  it('gives each subagent the work tools its own preset has', async () => {
+    const { sessionId } = await acceptedTicket()
+    onlyFor['child-1'] = ['web_fetch']
+    await subagentOf('child-1', sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: BASE }])
+    expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'web_fetch', 'skill'] }])
+  })
+  it('renews the restriction after a work tool unregisters, without adding a new work tool', async () => {
+    lateTools.push('web_fetch')
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    lateTools.splice(0, 1, 'mcp__playwright__late_tool', 'glob')
+    emitChange(sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
   })
   it('keeps the worker restricted when a renewed restriction cannot be installed', async () => {
     browserConfig('{"servers":["playwright"]}')
