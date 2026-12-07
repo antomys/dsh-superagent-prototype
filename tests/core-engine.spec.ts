@@ -1391,6 +1391,19 @@ describe('verified PR merges', () => {
     h.engine.report(ticketId, { state: 'ready', summary: 'Post-merge checks passed' })
     expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged', at: '2026-09-23T00:00:02.000Z' })
   })
+  it('delivers the first merge even if the worker has reported ready and its other PR stays open', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const first = { source: 'gh', id: 'pr-8' }, second = { source: 'gh', id: 'pr-9' }
+    h.engine.bindThread(ticketId, first, true)
+    h.engine.bindThread(ticketId, second, true)
+    h.engine.report(ticketId, { state: 'ready', summary: 'Both PRs ready' })
+    h.tick(1); h.engine.threadClosed(first, 'merged', '2026-09-23T00:00:01Z'); h.settle()
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.ended).toBeUndefined()
+    expect(ticket.inputs).toEqual([expect.objectContaining({ text: expect.stringMatching(/pr-8.*merged/) })])
+    expect(h.delivered).toEqual([[ticketId, ticket.inputs[0]!.id]])
+  })
   it('does not use an earlier assignment’s ready report while its replacement is pending', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!

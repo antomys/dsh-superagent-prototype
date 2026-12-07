@@ -57,7 +57,7 @@ export class Engine {
   }
   /**
    * Record a verified Thread close. An open ticket still needs to finish its followed Threads and any resumed or taken-up
-   * work. A merge additionally needs a ready report for current work; if work remains, the merge goes to the worker as an Input.
+   * work. A merge also needs a ready report for current work; if it leaves the ticket open, the worker gets an Input.
    */
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
     // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.

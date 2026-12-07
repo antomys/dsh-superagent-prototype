@@ -97,11 +97,11 @@ Reviews without a body, such as approvals, also arrive as Triggers and can wake 
 
 A Ticket follows the pull request it started from once its Executor reports it. It also follows each pull request opened from its branch once reported by the Executor or found by the GitHub Source. Reopened pull requests are followed again.
 
-The Ticket is done when none of the pull requests it opened remain open. If it opened none, all pull requests it follows must be closed. It then ends with the outcome of the last relevant close and keeps its Subscriptions, allowing a later human comment to resume it.
+A Ticket cannot end on a pull-request close while any pull request it opened remains open. If it opened none, all pull requests it follows must be closed. The latest relevant close determines the outcome. The Ticket keeps its Subscriptions so a later human comment can resume it.
 
-A close does not end the Ticket while resumed, retried or recovered work is unfinished. It also waits if the Executor acknowledged or answered a follow-up it owns but has not since made a non-progress Report or ended a turn after reading that message. A later `ready` Report ends the Ticket once the same pull-request completion rule is satisfied.
+A verified merge can end the Ticket only if its latest Report is `ready` for the current work: a replacement Assignment without a Report, or an active turn that has taken new input since that Report, still has work to do. If the Ticket stays open, its Executor receives the merge as an Input. That Input waits if the worker is blocked or failed and is replayed after restart if no step read it. An unmerged close does not need a `ready` Report, but both kinds of close still defer to unfinished resumed or taken-up work. A later `ready` or `dropped` Report can end the Ticket with the recorded outcome once the pull-request rule is met.
 
-Chat Channels receive one final notice about the pull-request outcome. GitHub already displays the outcome on the pull request itself. Removing a Ticket's Subscription to a pull request also stops it following that pull request.
+Chat Channels receive the final pull-request notice when the Ticket ends, not when a merge leaves it open to finish work. GitHub already displays the outcome on the pull request itself. Removing a Ticket's Subscription to a pull request also stops it following that pull request.
 
 "Awaiting review" therefore means a `ready` Report with a pull request.
 
