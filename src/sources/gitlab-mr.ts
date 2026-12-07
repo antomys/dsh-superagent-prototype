@@ -1,7 +1,7 @@
 /**
  * GitLab merge request tracking. GitLab cannot push events here, so a poll lists the agent account's merge requests in each
- * project, binds each one whose source branch is a ticket's to that ticket, passes its new notes to the ticket as Triggers, and
- * reports its merge or close. A note the agent account wrote while the ticket's worker was at work is that worker's own reply,
+ * project, binds each one that is a ticket's (by its branch, or as its worker reported it; see `ticketOf`) to that ticket,
+ * passes its new notes to the ticket as Triggers, and reports its merge or close. A note the agent account wrote while the ticket's worker was at work is that worker's own reply,
  * so it reaches the ticket as context and resumes nothing.
  *
  * GitLab posts no note when a merge request starts to conflict, when a review leaves threads open or when its pipeline fails,
@@ -86,10 +86,35 @@ export function ticketBranch(ticket: Pick<Ticket, 'execution'>, branch: string):
   const leaf = branch.split('/').at(-1) ?? ''
   return leaf === name || new RegExp(`^[A-Za-z][A-Za-z0-9_]*-\\d+-${escape(name)}$`).test(leaf)
 }
-/** The ticket a branch belongs to: an open one before an ended one, the newest first among each. */
-export function ticketOf(ctx: Pick<SourceContext, 'tickets'>, branch: string): Ticket | undefined {
-  const matching = ctx.tickets.list().filter(item => ticketBranch(item, branch))
-  return matching.find(item => liveTicket(item)) ?? matching[0]
+/** True when `text` names merge request `iid` of `project`: by its URL, or as `project!iid` or `<last path segment>!iid`. */
+export function namesMergeRequest(text: string, project: string, iid: number): boolean {
+  if (new RegExp(`/${escape(project)}/-/merge_requests/${iid}(?!\\d)`).test(text)) return true
+  for (const [, path] of text.matchAll(new RegExp(`(?<![\\w./-])([\\w./-]+)!${iid}(?!\\d)`, 'g'))) {
+    if (path === project || project.endsWith('/' + path)) return true
+  }
+  return false
+}
+/** The issue keys of the threads a ticket replies on, such as `PROJ-12` of `tracker:PROJ-12`. */
+const issueKeys = (ticket: Ticket): string[] =>
+  (ticket.channels ?? []).flatMap(channel => /^[^:]+:([A-Za-z][A-Za-z0-9_]*-\d+)$/.exec(channel.thread)?.[1]?.toUpperCase() ?? [])
+const one = (tickets: Ticket[]): Ticket | undefined => tickets.length === 1 ? tickets[0] : undefined
+/**
+ * The ticket a merge request belongs to. A branch named after a ticket decides, an open ticket before an ended one, the newest
+ * first among each. Without one, merge request `project!iid` is the ticket's that is already bound to it, else the single open
+ * ticket whose issue key starts the branch's last segment, else the single open ticket whose worker named it in a report, as
+ * workers do right after opening one.
+ */
+export function ticketOf(ctx: Pick<SourceContext, 'tickets'> & Partial<Pick<SourceContext, 'threads'>>, branch: string, project?: string, iid?: number): Ticket | undefined {
+  const tickets = ctx.tickets.list()
+  const matching = tickets.filter(item => ticketBranch(item, branch))
+  if (matching.length || project === undefined || iid === undefined) return matching.find(item => liveTicket(item)) ?? matching[0]
+  const thread = ctx.threads?.get(`${SOURCE}:${mergeRequestThread(project, iid)}`)
+  const bound = tickets.filter(item => thread?.subscriptions.includes(item.id) && !thread.context?.includes(item.id))
+  if (bound.length) return bound.find(item => liveTicket(item)) ?? bound[0]
+  const live = tickets.filter(item => liveTicket(item))
+  const leaf = (branch.split('/').at(-1) ?? '').toUpperCase()
+  return one(live.filter(item => issueKeys(item).some(key => leaf === key || leaf.startsWith(key + '-'))))
+    ?? one(live.filter(item => item.assignments.some(assignment => assignment.report && namesMergeRequest(assignment.report.summary, project, iid))))
 }
 /** Whether ISO time `a` is after `b`, whatever offsets they carry; an unreadable time counts as after. */
 const isAfter = (a: string, b: string): boolean => { const x = Date.parse(a), y = Date.parse(b); return Number.isNaN(x) || Number.isNaN(y) || x > y }
@@ -216,7 +241,7 @@ function untrack(ctx: SourceContext, thread: string): void {
 }
 
 /**
- * One poll of one project: the agent's merge requests updated since `since`. Each one on a ticket's branch binds to that ticket
+ * One poll of one project: the agent's merge requests updated since `since`. Each one that is a ticket's binds to that ticket
  * (an ended ticket only subscribes), passes its new notes, and reports its merge or close. Notes are passed on from `since`,
  * which trails the previous poll, so none written before a merge request was first polled is lost; on the `first` poll,
  * which looks back a long way, from now, so history does not resume tickets.
@@ -228,7 +253,7 @@ export async function pollProject(ctx: SourceContext, gitlab: GitlabAccount, pro
   let passed = 0
   for (const mr of mrs) {
     if (signal?.aborted) break
-    const ticket = ticketOf(ctx, mr.source_branch)
+    const ticket = ticketOf(ctx, mr.source_branch, project, mr.iid)
     if (!ticket) continue
     const thread = mergeRequestThread(project, mr.iid)
     // A person stopped the ticket: its merge request is no longer tracked, so polling can pause.
@@ -339,7 +364,7 @@ export async function checkMergeRequests(ctx: SourceContext, gitlab: GitlabAccou
       '&state=opened', signal)
     for (const item of open) {
       if (signal?.aborted) break
-      const ticket = ticketOf(ctx, item.source_branch)
+      const ticket = ticketOf(ctx, item.source_branch, project, item.iid)
       if (!ticket) continue
       const thread = mergeRequestThread(project, item.iid)
       const stopped = ticket.ended?.by === 'human'

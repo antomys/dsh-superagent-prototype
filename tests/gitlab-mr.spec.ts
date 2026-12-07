@@ -177,6 +177,54 @@ describe('GitLab merge request tracking', () => {
     expect(ticketOf(fake([ended]).ctx, 'PROJ-3-fix-bug')?.id).toBe('t1')
   })
 
+  describe('merge requests on a branch not named after the ticket', () => {
+    const reported = (summary: string): Partial<Ticket> => ({ assignments: [{ id: 'a', state: 'running', createdAt: past,
+      report: { state: 'progress', summary, at: past } }] } as never)
+    const issue = (key: string): Partial<Ticket> => ({ channels: [{ source: 'tracker', thread: `tracker:${key}`, address: { key } }] } as never)
+    const url = 'https://gitlab.example.com/dev/example-service/-/merge_requests/5'
+
+    it('binds one the ticket\'s report names, as a Markdown link, a bare URL or a reference', async () => {
+      for (const summary of [`MR opened: [example-service!5](${url})`, `MR opened: ${url}`, 'example-service!5 opened', 'dev/example-service!5 opened']) {
+        const h = fake([ticket('t1', 'wait-units-abc', reported(summary))])
+        h.set([mr(5, 'custom-branch')])
+        await pollMergeRequests(h.ctx, gitlab, undefined)
+        expect(h.bound, summary).toEqual(['t1 gitlab:dev/example-service!5'])
+      }
+    })
+    it('does not bind one the report does not name, or names in another project or with another number', async () => {
+      for (const summary of [`${url}0 opened`, 'example-service!50', 'other/example-service-ui!5', 'https://gitlab.example.com/dev/other/-/merge_requests/5', 'nothing yet']) {
+        const h = fake([ticket('t1', 'wait-units-abc', reported(summary))])
+        h.set([mr(5, 'custom-branch')])
+        await pollMergeRequests(h.ctx, gitlab, undefined)
+        expect(h.bound, summary).toEqual([])
+      }
+    })
+    it('binds one an open merge request sweep finds, so a merge request missed before is bound after a restart', async () => {
+      const h = fake([ticket('t1', 'wait-units-abc', reported(`[example-service!5](${url}) waits for review`))])
+      // The poll since the restart does not list it: it was not updated since.
+      h.set([mr(5, 'custom-branch')])
+      await checkMergeRequests(h.ctx, gitlab, undefined, Date.now() + HEALTH_EVERY_MS)
+      expect(h.bound).toEqual(['t1 gitlab:dev/example-service!5'])
+    })
+    it('binds one whose branch starts with the issue key of the single open ticket on that issue', async () => {
+      const h = fake([ticket('t1', 'wait-units-abc', issue('PROJ-7'))])
+      h.set([mr(5, 'PROJ-7-custom-name'), mr(6, 'PROJ-70-other'), mr(8, 'feat/proj-7-lower')])
+      await pollMergeRequests(h.ctx, gitlab, undefined)
+      expect(h.bound).toEqual(['t1 gitlab:dev/example-service!5', 't1 gitlab:dev/example-service!8'])
+      const two = fake([ticket('t1', 'a-abc', issue('PROJ-7')), ticket('t2', 'b-def', issue('PROJ-7'))])
+      two.set([mr(5, 'PROJ-7-custom-name')])
+      await pollMergeRequests(two.ctx, gitlab, undefined)
+      expect(two.bound).toEqual([])
+    })
+    it('keeps following one bound before once its ticket ended: reports its merge', async () => {
+      const h = fake([ticket('t1', 'wait-units-abc', { ended: { by: 'executor' } } as never)])
+      h.subscribe('gitlab:dev/example-service!5', 't1')
+      h.set([mr(5, 'custom-branch', 'merged', { merged_at: past })])
+      await pollMergeRequests(h.ctx, gitlab, undefined)
+      expect(h.closed).toEqual(['dev/example-service!5 merged'])
+    })
+  })
+
   describe('approval wake', () => {
     const alice = { id: 11, username: 'alice' }, bob = { id: 12, username: 'bob' }
     const thread = 'gitlab:dev/example-service!5'
