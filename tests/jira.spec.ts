@@ -128,10 +128,10 @@ describe('Jira Source', () => {
     }
     const writes = (calls: Calls) => calls.filter(c => c[0] === 'editJiraIssue').map(c => c[1])
     async function enter(configured: typeof on, fields: Record<string, unknown>, updated = '2026-03-10T03:59:00Z', status = 'In Progress') {
-      const w = fake(); const calls: Calls = []
+      const w = fake(); const calls: Calls = []; const failures: string[] = []
       await pollJira(w.ctx, jira(calls, fields), configured)
-      const detail = await pollJira(w.ctx, jira(calls, fields, [entering(updated, status)]), configured)
-      return { ...w, calls, detail }
+      await pollJira(w.ctx, jira(calls, fields, [entering(updated, status)]), configured, undefined, line => failures.push(line))
+      return { ...w, calls, failures }
     }
 
     it('sets the day the issue entered In Progress in the configured zone when the field is empty', async () => {
@@ -145,7 +145,7 @@ describe('Jira Source', () => {
       expect(writes((await enter(on, { customfield_10001: null }, undefined, 'To Do')).calls)).toEqual([])
       const missing = await enter(on, {})
       expect(writes(missing.calls)).toEqual([])
-      expect(missing.detail).toMatch(/start date of PROJ-2 not set/)
+      expect(missing.failures).toEqual([expect.stringMatching(/start date of PROJ-2 not set/)])
     })
     it('does nothing unless configured', async () => {
       const { calls, received } = await enter(config, { customfield_10001: null })
@@ -172,11 +172,25 @@ describe('Jira Source', () => {
         return jira(calls, { customfield_10001: null }, issues)(tool, args)
       }
       await pollJira(w.ctx, failing([]), on)
-      expect(await pollJira(w.ctx, failing([entering('2026-03-10T15:00:00Z')]), on)).toMatch(/start date of PROJ-2 not set: .*Jira is down/)
+      const failures: string[] = []
+      await pollJira(w.ctx, failing([entering('2026-03-10T15:00:00Z')]), on, undefined, line => failures.push(line))
+      expect(failures).toEqual([expect.stringMatching(/start date of PROJ-2 not set: .*Jira is down/)])
       expect(w.received).toHaveLength(1)
       await pollJira(w.ctx, failing([]), on)
       await pollJira(w.ctx, failing([entering('2026-03-10T15:00:00Z')]), on)
       expect(writes(calls)).toHaveLength(2)
+    })
+    it('reports a failure when it happens, so a later error in the same poll does not lose it', async () => {
+      const w = fake(); const calls: Calls = []; const failures: string[] = []
+      await pollJira(w.ctx, jira(calls, {}), on)
+      const found = [entering('2026-03-10T15:00:00Z'), { ...entering('2026-03-10T15:00:00Z'), id: 'PROJ-3', key: 'PROJ-3' }]
+      const broken = async (tool: string, args: Record<string, unknown>) => {
+        if (tool === 'editJiraIssue') throw new Error('Jira is down')
+        return jira(calls, { customfield_10001: null }, found)(tool, args)
+      }
+      const ctx = { ...w.ctx, receive: async (t: { meta: { key: string } }) => { if (t.meta.key === 'PROJ-3') throw new Error('store is full'); return {} } } as unknown as typeof w.ctx
+      await expect(pollJira(ctx, broken, on, undefined, line => failures.push(line))).rejects.toThrow('store is full')
+      expect(failures).toEqual([expect.stringMatching(/start date of PROJ-2 not set/)])
     })
   })
 })

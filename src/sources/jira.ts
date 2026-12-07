@@ -199,7 +199,8 @@ export function jiraKind(call: ReturnType<typeof atlassianCaller>, state: () => 
 }
 
 /** One poll: the issues matching the JQL now; each one that was not matching before becomes a Trigger. */
-export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: JiraConfig, signal?: AbortSignal): Promise<string> {
+export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: JiraConfig, signal?: AbortSignal,
+  startDateFailed: (line: string) => void = () => {}): Promise<string> {
   const site = siteOf(config)
   if (!site) throw new Error('The Jira Source names no site')
   const issues: Issue[] = []
@@ -223,7 +224,6 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
   }
   const matching = { ...before }
   let started = 0
-  const failures: string[] = []
   for (const issue of issues) {
     if (signal?.aborted) break
     const seen = matching[issue.key]
@@ -233,7 +233,7 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
     await ctx.receive(trigger)
     // A Trigger the Engine already holds, after a restart, still gets its start date if none was attempted.
     const failure = await setStartDate(ctx, call, config, issue, trigger)
-    if (failure) failures.push(failure)
+    if (failure) startDateFailed(failure)
     ctx.threads.describe(SOURCE + ':' + issue.key, { label: issue.key + ' ' + (issue.fields.summary ?? ''), url: issueUrl(config, issue.key) })
     matching[issue.key] = { entries: entry, present: true }
     ctx.state.set(MATCHING, matching)
@@ -242,7 +242,7 @@ export async function pollJira(ctx: SourceContext, call: AtlassianCall, config: 
   if (signal?.aborted) return issues.length + ' issues matching; ' + started + ' new; stopped'
   if (complete) for (const [issueKey, seen] of Object.entries(matching)) if (seen.present && !now.has(issueKey)) matching[issueKey] = { ...seen, present: false }
   ctx.state.set(MATCHING, matching)
-  return issues.length + ' issues matching; ' + started + ' new' + failures.map(line => '; ' + line).join('')
+  return issues.length + ' issues matching; ' + started + ' new'
 }
 
 /**
@@ -329,6 +329,8 @@ export async function pollComments(ctx: SourceContext, call: AtlassianCall, conf
 
 async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSignal, wake = new Wake(), webhook?: { sync(): Promise<string> }): Promise<void> {
   let failures = 0
+  // Start date failures wait here for the next report, so an error later in the poll does not lose them.
+  const lost: string[] = []
   await ctx.ready
   if (!ctx.configured()) { ctx.report('jira', health('paused', 'setupPending')); return }
   while (!signal.aborted) {
@@ -336,16 +338,16 @@ async function watch(ctx: SourceContext, call: AtlassianCall, signal: AbortSigna
     const hook = await webhook?.sync()
     try {
       if (config) {
-        const detail = await pollJira(ctx, call, config, signal)
+        const detail = await pollJira(ctx, call, config, signal, line => lost.push(line))
         const comments = await pollComments(ctx, call, config, signal)
         await runAtlassianExport(ctx, call, config)
-        ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments' + (hook ? '; ' + hook : ''), at: new Date().toISOString() })
+        ctx.report('jira', { state: 'ready', detail: detail + '; ' + comments + ' new comments' + lost.splice(0).map(line => '; ' + line).join('') + (hook ? '; ' + hook : ''), at: new Date().toISOString() })
       }
       else ctx.report('jira', health('paused', 'sourceOff'))
       failures = 0
     } catch (error) {
       failures += 1
-      if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 1)) ctx.report('jira', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
+      if (!signal.aborted && failures >= (config?.failuresBeforeError ?? 1)) ctx.report('jira', health('error', 'pollFailures', { count: String(failures), error: String(error) + lost.splice(0).map(line => '; ' + line).join('') }))
     }
     await wake.wait((ctx.config<JiraConfig>(SOURCE)?.pollSeconds ?? 60) * 1000, signal)
   }
