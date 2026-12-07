@@ -373,13 +373,18 @@ export class Tickets extends EnginePart {
     for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)
   }
   /**
-   * A merge needs a ready report not superseded by a new Assignment or a turn working on newer input.
+   * A merge needs a current ready report, with no newer work or unread merge for its worker.
    * Any close still defers to taken-up work and to work resumed since the close that has not reported ready or has received
    * Inputs since that report.
    */
   private unfinished(ticket: Ticket, at: string, requireReady: boolean): boolean {
-    if (requireReady && (latestReport(ticket)?.state !== 'ready'
-      || ticket.assignments.some(assignment => assignment.state !== 'ended' && (!assignment.report || assignment.workingOnInput)))) return true
+    if (requireReady) {
+      const running = runningAssignment(ticket)
+      if (latestReport(ticket)?.state !== 'ready'
+        || ticket.assignments.some(assignment => assignment.state !== 'ended' && (!assignment.report || assignment.workingOnInput))
+        || ticket.inputs.some(input => isMergeInput(input) && !input.readAt
+          && (ticket.undelivered.includes(input.id) || (!!running && input.deliveredTo === running.id)))) return true
+    }
     const until = readUntil(ticket, false)
     const taken = this.triggersOf(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger' && !readBefore(input, until) ? [input.id] : []))
       .some(trigger => this.owners(trigger).includes(ticket.id) && this.takenUp(ticket, trigger))

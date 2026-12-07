@@ -1,7 +1,7 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { isMergeInput, latestAssignment, liveTicket, runningAssignment, tracksInputRead } from './model.ts'
+import { isMergeInput, latestAssignment, liveTicket, runningAssignment, tracksInputRead, waitsForPerson } from './model.ts'
 import type { ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -56,15 +56,18 @@ export class Assignments extends EnginePart {
     delete ticket.delivery
     this.repo.tickets.save(ticket)
   }
-  /** Records when the worker's Session of an open ticket took `inputIds` into a step, from which its model reads them. */
-  read(ticketId: string, inputIds: string[]): void {
+  /** Records a step taking tracked Inputs or a direct human request to the worker. */
+  read(ticketId: string, inputIds: string[] | 'direct'): void {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
-    const running = runningAssignment(ticket)
-    for (const input of ticket.inputs) if (tracksInputRead(input) && inputIds.includes(input.id) && !input.readAt) {
+    let tookWork = inputIds === 'direct'
+    if (inputIds !== 'direct') for (const input of ticket.inputs) {
+      if (!tracksInputRead(input) || !inputIds.includes(input.id) || input.readAt) continue
       input.readAt = this.now()
-      if (running) running.workingOnInput = true
+      tookWork = true
     }
+    const running = runningAssignment(ticket)
+    if (running && tookWork) running.workingOnInput = true
     this.repo.tickets.save(ticket)
   }
   turnEnded(ticketId: string, assignmentId: string): void {
@@ -119,7 +122,7 @@ export class Assignments extends EnginePart {
     const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
     if (!assignment) throw new UserError('unknownAssignment')
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
-    const at = this.now()
+    const at = this.now(), wasWaiting = waitsForPerson(ticket)
     const previous = ticket.attention
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
     const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
@@ -143,6 +146,10 @@ export class Assignments extends EnginePart {
     // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.
     const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
+    else if (wasWaiting && !waitsForPerson(ticket) && assignment.state === 'running'
+      && ticket.inputs.some(input => isMergeInput(input) && ticket.undelivered.includes(input.id))) {
+      this.options.executor.deliver(ticket, assignment)
+    }
     return this.require(ticketId)
   }
   /** The ticket, while it is open and `assignmentId` runs it. */

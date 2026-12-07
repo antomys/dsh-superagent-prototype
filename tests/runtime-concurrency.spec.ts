@@ -411,17 +411,23 @@ describe('a worker whose work runs in the background', () => {
     const page = await h.api('GET', `tickets/${one.ticket.id}`)
     expect((page.body as { assignments: Record<string, unknown>[] }).assignments[0]).not.toHaveProperty('turnEndedAt')
   })
-  it('does not use an old ready report while an approval-triggered turn is deploying the merge', async () => {
+  it.each(['approval', 'direct request'] as const)('does not use an old ready report while a turn started by %s is deploying the merge', async startedBy => {
     const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
     const pr = { source: 'github', id: '7' }
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
     h.runtime.engine.bindThread(one.ticket.id, pr, true)
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'ready', summary: 'PR ready' })
     idle(one.sessionId); await h.runtime.idle()
-    const approval: Trigger = { id: 'approval', source: 'github', threads: [pr], actor: { source: 'github', id: 'reviewer' },
-      human: true, at: new Date().toISOString(), text: 'Approved', meta: {} }
-    h.runtime.receive(approval); await h.runtime.idle()
-    expect(h.agents.get(one.sessionId)!.status).toBe('running')
+    const agent = h.agents.get(one.sessionId)!
+    if (startedBy === 'direct request') {
+      agent.steer({ id: 'direct', role: 'user', content: [{ type: 'text', text: 'Deploy and verify' }], source: { kind: 'user' } } as never)
+    } else {
+      const approval: Trigger = { id: 'approval', source: 'github', threads: [pr], actor: { source: 'github', id: 'reviewer' },
+        human: true, at: new Date().toISOString(), text: 'Approved', meta: {} }
+      h.runtime.receive(approval)
+    }
+    await h.runtime.idle()
+    expect(agent.status).toBe('running')
     h.jobs.run(one.sessionId)
     h.runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
     expect(ticket().ended).toBeUndefined()
@@ -737,7 +743,8 @@ describe('what a worker read', () => {
     await h.runtime.idle(); await later()
     expect(sent()).toBe(2)
   })
-  it.each(['blocked', 'failed'] as const)('holds a merge without waking a %s worker, then delivers it once work resumes', async state => {
+  it.each([['blocked', 'follow-up'], ['failed', 'retry'], ['blocked', 'direct request']] as const)
+  ('holds a merge without waking a %s worker, then delivers it after %s', async (state, resumedBy) => {
     const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
     const pr = { source: 'github', id: '7' }
     h.runtime.engine.bindThread(one.ticket.id, pr, true)
@@ -751,7 +758,12 @@ describe('what a worker read', () => {
     expect(copies()).toHaveLength(0)
     expect(h.agents.get(one.sessionId)!.status).toBe('idle')
     await later()
-    if (state === 'blocked') h.runtime.receive(feishu('2', 'Continue', { mentions: [], root_id: 'om_1' }))
+    if (resumedBy === 'direct request') {
+      h.agents.get(one.sessionId)!.steer({ id: 'direct', role: 'user', content: [{ type: 'text', text: 'Continue' }], source: { kind: 'user' } } as never)
+      await h.runtime.idle()
+      expect(copies()).toHaveLength(0)
+      await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Continuing' })
+    } else if (resumedBy === 'follow-up') h.runtime.receive(feishu('2', 'Continue', { mentions: [], root_id: 'om_1' }))
     else h.runtime.engine.retryTicket(one.ticket.id)
     await h.runtime.idle()
     expect(copies()).toHaveLength(1)
@@ -772,7 +784,7 @@ describe('what a worker read', () => {
     expect(copies()).toHaveLength(read ? 1 : 2)
     expect(new Set(copies().map(([call]) => call.id)).size).toBe(1)
   })
-  it('replays an unread merge even when restart keeps the settled assignment', async () => {
+  it.each([false, true])('wakes a settled worker for an unread merge after restart (still in inbox: %s)', async stillPending => {
     const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
     const pr = { source: 'github', id: '7' }
     h.runtime.engine.bindThread(one.ticket.id, pr, true)
@@ -782,13 +794,17 @@ describe('what a worker read', () => {
     expect(copies()).toHaveLength(1)
     await later()
     h.runtime.engine.report(one.ticket.id, { state: 'waiting', summary: 'Waiting for PR' })
-    // The restart drops a claimed merge message, but keeps this settled assignment and its session.
-    h.claim(one.sessionId)
-    h.agents.get(one.sessionId)!.inbox.remove(copies()[0]![0].id)
+    // A cut-off step may lose the message or leave it waiting. Either way the kept session must start a turn.
+    const agent = h.agents.get(one.sessionId)!
+    if (!stillPending) {
+      h.claim(one.sessionId)
+      agent.inbox.remove(copies()[0]![0].id)
+    }
     h.runtime.executor.resume()
     await h.runtime.idle()
     expect(copies()).toHaveLength(2)
     expect(copies()[1]![0].id).toBe(copies()[0]![0].id)
+    expect(agent.status).toBe('running')
     expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments).toHaveLength(1)
   })
   it('counts a message that woke a ticket as read by a later dropped report once a step of its worker took it', async () => {

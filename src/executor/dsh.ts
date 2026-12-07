@@ -342,7 +342,15 @@ export class DshExecutor implements Executor {
     const message = inputMessage(input, trigger)
     if (message === undefined) return
     const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
-    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
+    const sessionId = workerSessionId(ticket.id)
+    await this.host.sessions.prompt(sessionId, input.id, text, 'steer', () => {
+      live()
+      // A settled assignment can retain the old inbox copy after restart; re-steer it to start an idle worker's turn.
+      if (isMergeInput(input) && input.readAt === null) {
+        const agent = this.host.context.agents.get(sessionId as SessionId)
+        if (agent?.status === 'idle') agent.inbox.remove(this.host.sessions.promptedId(input.id))
+      }
+    })
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
@@ -493,13 +501,14 @@ export class DshExecutor implements Executor {
       const ticketId = ticketOfSession(agent.id)
       if (ticketId !== undefined && message.source.kind === 'user') this.personal.set(ticketId, now())
     }))
-    // The Inputs a message of dsh-superagent's carries, which its worker reads once the Session took the message into its
-    // history: a step that claimed it may be cancelled or fail before, which drops it.
+    // The worker reads input once its Session takes the message into its history; a cut-off claim does not count.
     this.disposers.push(ctx.on('session/event', (session, event) => {
       const ticketId = ticketOfSession(session.id)
-      if (event.type !== 'user/message' || ticketId === undefined || event.data.source.kind !== 'dsh-superagent' || this.host.closing()) return
+      if (event.type !== 'user/message' || ticketId === undefined || this.host.closing()) return
       const message = event.data
+      if (message.source.kind !== 'user' && message.source.kind !== 'dsh-superagent') return
       void this.background(Promise.resolve().then(() => {
+        if (message.source.kind === 'user') { this.host.engine.inputsRead(ticketId, 'direct'); return }
         const read = this.host.store.tickets.get(ticketId)?.inputs.filter(input => tracksInputRead(input) && !input.readAt
           && this.host.sessions.promptedId(input.id) === message.id).map(input => input.id) ?? []
         if (read.length) this.host.engine.inputsRead(ticketId, read)

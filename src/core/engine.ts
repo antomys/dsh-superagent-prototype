@@ -182,11 +182,11 @@ export class Engine {
     this.repo.atomic(() => { this.assignments.delivered(ticketId, assignmentId, inputIds) })
   }
   /**
-   * The Executor's fact that the worker's Session of an open ticket took the messages that carried Inputs into a step, from
-   * which its model reads them: a report or the end of a turn after that counts them as read at the ticket's end.
+   * The Executor's fact that a worker step took the tracked Inputs or a direct human request into the Session. A later
+   * report or turn end counts tracked messages as read at the ticket's end.
    * @throws UserError when the ticket is unknown.
    */
-  inputsRead(ticketId: string, inputIds: string[]): void {
+  inputsRead(ticketId: string, inputIds: string[] | 'direct'): void {
     this.repo.atomic(() => { this.assignments.read(ticketId, inputIds) })
   }
   /** The Executor's fact that a turn of the worker of the Assignment that runs the ticket ended, after a report too. */

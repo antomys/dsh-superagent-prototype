@@ -261,7 +261,8 @@ export type TicketInput =
 export const tracksInputRead = (input: TicketInput): input is Extract<TicketInput, { kind: 'trigger' | 'note' }> =>
   input.kind === 'trigger' || isMergeInput(input)
 /** Whether an input is a verified merge note, distinguished from ordinary notes for delivery and retry. */
-export const isMergeInput = (input: TicketInput | undefined): boolean => input?.kind === 'note' && input.verifiedMerge === true
+export const isMergeInput = (input: TicketInput | undefined): input is Extract<TicketInput, { kind: 'note' }> & { verifiedMerge: true } =>
+  input?.kind === 'note' && input.verifiedMerge === true
 
 /**
  * How a Policy change bears on a ticket: the rules it was accepted under that changed, with their instruction now, or no

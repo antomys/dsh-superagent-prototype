@@ -1404,6 +1404,40 @@ describe('verified PR merges', () => {
     expect(ticket.inputs).toEqual([expect.objectContaining({ text: expect.stringMatching(/pr-8.*merged/) })])
     expect(h.delivered).toEqual([[ticketId, ticket.inputs[0]!.id]])
   })
+  it('delivers both merge inputs when two PRs merge before the ready worker receives either', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const first = { source: 'gh', id: 'pr-8' }, second = { source: 'gh', id: 'pr-9' }
+    h.engine.bindThread(ticketId, first, true)
+    h.engine.bindThread(ticketId, second, true)
+    h.engine.report(ticketId, { state: 'ready', summary: 'Both PRs ready' })
+    h.tick(1); h.engine.threadClosed(first, 'merged', '2026-09-23T00:00:01Z')
+    h.tick(1); h.engine.threadClosed(second, 'merged', '2026-09-23T00:00:02Z')
+    h.settle()
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.ended).toBeUndefined()
+    expect(ticket.inputs).toEqual([
+      expect.objectContaining({ text: expect.stringMatching(/pr-8.*merged/) }),
+      expect.objectContaining({ text: expect.stringMatching(/pr-9.*merged/) }),
+    ])
+    expect(h.delivered).toEqual(ticket.inputs.map(input => [ticketId, input.id]))
+    h.engine.report(ticketId, { state: 'ready', summary: 'Both merges verified' })
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
+  })
+  it('does not count a merge input discarded when an earlier assignment ended', () => {
+    const h = harness()
+    const ticketId = accepted(h).ticketId!
+    const first = { source: 'gh', id: 'pr-8' }, second = { source: 'gh', id: 'pr-9' }
+    h.engine.bindThread(ticketId, first, true)
+    h.engine.bindThread(ticketId, second, true)
+    h.tick(1); h.engine.threadClosed(first, 'merged', '2026-09-23T00:00:01Z')
+    h.engine.report(ticketId, { state: 'dropped', summary: 'Nothing more to do' })
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'dropped' })
+    h.tick(1); h.engine.receive(trigger('2')); h.settle()
+    h.engine.report(ticketId, { state: 'ready', summary: 'Follow-up done' })
+    h.tick(1); h.engine.threadClosed(second, 'merged', '2026-09-23T00:00:03Z')
+    expect(h.repo.tickets.get(ticketId)!.ended).toMatchObject({ outcome: 'merged' })
+  })
   it('does not use an earlier assignment’s ready report while its replacement is pending', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
