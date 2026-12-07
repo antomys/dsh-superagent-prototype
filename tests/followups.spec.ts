@@ -347,3 +347,13 @@ it('renders the operator\'s message and keeps a plain note context only', () => 
   expect(inputMessage({ id: 'i', kind: 'note', text: 'Ship it.', at: '', operator: true })).toMatch(/^Message from the operator.*The message:\n\nShip it\.$/s)
   expect(inputMessage({ id: 'i', kind: 'note', text: 'FYI.', at: '' })).toBe('Note from the orchestrator, for context only: FYI.')
 })
+
+it('keeps the answer options a worker offers with its question for a person', async () => {
+  h = await startRuntime()
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Needs a decision.', human_action: 'Desktop too?', options: ['Yes', 'No'] })
+  expect(h.runtime.store.tickets.get(ticket.id)!.attention).toMatchObject({ question: 'Desktop too?', options: ['Yes', 'No'] })
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Asked.', human_action: 'Tablet too?' })
+  expect(h.runtime.store.tickets.get(ticket.id)!.attention).not.toHaveProperty('options')
+  await expect(h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'x', human_action: 'One?', options: ['Only'] })).rejects.toThrow()
+})

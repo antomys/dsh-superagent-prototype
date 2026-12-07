@@ -38,6 +38,7 @@ import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
 import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
+import { OperatorQuestions } from './questions.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
@@ -51,6 +52,8 @@ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
 
+/** How often the main Session's question card is brought in step with the workers' open questions. */
+const QUESTION_SYNC_MS = 3000
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
  * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
@@ -214,6 +217,11 @@ export class Runtime extends Service implements SourceHost {
     this.executor.resume()
     this.passes.start()
     this.effects.start()
+    // Workers' questions for a person wait as one card in the main Session's chat until answered (see OperatorQuestions).
+    const questions = new OperatorQuestions({ context: this.ctx, store: this.store, engine: this.engine, masterId: this.masterId })
+    const asking = setInterval(() => { try { questions.sync() } catch { /* The next tick tries again. */ } }, QUESTION_SYNC_MS)
+    asking.unref?.()
+    this.disposers.push(() => { clearInterval(asking); questions.dispose() })
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   private httpHost(): HttpHost {
