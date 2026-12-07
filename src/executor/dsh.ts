@@ -345,8 +345,8 @@ export class DshExecutor implements Executor {
     const sessionId = workerSessionId(ticket.id)
     await this.host.sessions.prompt(sessionId, input.id, text, 'steer', () => {
       live()
-      // A settled assignment can retain the old inbox copy after restart; re-steer it to start an idle worker's turn.
-      if (isMergeInput(input) && input.readAt === null) {
+      // Re-steer an idle worker's unread inbox copy, even if the restart interrupted its ticket acknowledgement.
+      if (isMergeInput(input) && input.readAt == null) {
         const agent = this.host.context.agents.get(sessionId as SessionId)
         if (agent?.status === 'idle') agent.inbox.remove(this.host.sessions.promptedId(input.id))
       }

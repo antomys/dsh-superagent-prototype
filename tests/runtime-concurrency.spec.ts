@@ -807,6 +807,30 @@ describe('what a worker read', () => {
     expect(agent.status).toBe('running')
     expect(h.runtime.store.tickets.get(one.ticket.id)!.assignments).toHaveLength(1)
   })
+  it('wakes the worker after a restart between merge inbox persistence and ticket acknowledgement', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot Fix this'))
+    const pr = { source: 'github', id: '7' }
+    const agent = h.agents.get(one.sessionId)!
+    const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    h.runtime.engine.bindThread(one.ticket.id, pr, true)
+    h.runtime.engine.report(one.ticket.id, { state: 'waiting', summary: 'Waiting for PR' })
+    // The session has accepted and flushed the message, but the ticket does not get the delivery receipt.
+    vi.spyOn(h.runtime.engine, 'inputsDelivered').mockImplementationOnce(() => { throw new Error('Interrupted before acknowledgement') })
+    h.runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
+    await h.runtime.idle()
+    const copies = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('github:7 was merged'))
+    expect(copies()).toHaveLength(1)
+    expect(agent.inbox.nextStep.map(message => message.id)).toContain(copies()[0]![0].id)
+    expect(ticket().undelivered).toHaveLength(1)
+
+    h.runtime.executor.resume()
+    await h.runtime.idle()
+    expect(agent.status).toBe('running')
+    expect(copies()).toHaveLength(2)
+    expect(copies()[1]![0].id).toBe(copies()[0]![0].id)
+    expect(ticket().assignments).toHaveLength(1)
+    expect(ticket().undelivered).toEqual([])
+  })
   it('counts a message that woke a ticket as read by a later dropped report once a step of its worker took it', async () => {
     const { one, thanks } = await completed()
     // The resumed Assignment's message wakes the worker; its next step takes the note that it resumed and the message.
