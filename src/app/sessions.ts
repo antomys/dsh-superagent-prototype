@@ -356,8 +356,9 @@ export class Sessions {
     const parent = scopeParentOf(agent)
     // This agent's own work tools at its start, by its own preset: a tool the profile registers later is never added.
     const start = WORK_TOOLS.filter(name => agent.ctx.tools.get(name, parent))
-    // `definitions` lists the visible tools without copying their schemas, which `schemas` does on every call.
-    const visibleNames = () => (agent.ctx.tools as unknown as { definitions(scope: unknown): readonly { name: string }[] }).definitions(parent).map(tool => tool.name)
+    // `definitions` lists the visible tools without copying their schemas, which `schemas` does on every call; a DSH before it has `schemas` only.
+    const registry = agent.ctx.tools as unknown as Record<'definitions' | 'schemas', ((scope: unknown) => readonly { name: string }[]) | undefined>
+    const visibleNames = () => (registry.definitions ? registry.definitions(parent) : registry.schemas!(parent)).map(tool => tool.name)
     // Public MCP names are never parsed by DSH and carry no owner, so a tool belongs to the longest name of a server that exists
     // now (read at each computation, as servers come and go) prefixing it: a listed server does not get the tools of another
     // whose name extends its own.

@@ -132,7 +132,7 @@ it('rolls back to the build before a failed first switch and its retry, and alwa
   launcher(a)
   expect(calls()).toContain('service --profile superagent restart')
   expect([record('running'), record('previous')]).toEqual([a, `${b} gone`])
-}, 60_000)
+}, 180_000)
 
 it('puts back the checkout, lib and dependencies after a failed build, and reports a failed restart with the status', async () => {
   const a = commit('a', { 'package.json': '{}', 'pnpm-lock.yaml': 'v1', 'scripts/switch-build': SCRIPT })

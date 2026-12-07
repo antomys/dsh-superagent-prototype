@@ -51,6 +51,7 @@ let lateTools: string[]
 let mcpServers: string[]
 let onlyFor: Record<string, string[]>
 let restrictLog: string[]
+let toolList: 'definitions' | 'schemas'
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
 async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
@@ -166,6 +167,7 @@ beforeEach(async () => {
   onlyFor = {}
   mcpServers = ['playwright', 'playwright-2', 'playwright-x', 'other']
   restrictLog = []
+  toolList = 'definitions'
   deliveries = vi.fn()
   controller = {
     create: vi.fn(async ({ sessionId, agentPreset }) => {
@@ -185,7 +187,8 @@ beforeEach(async () => {
           const own = scope === agents.get(sessionId)
           return (scope === preset || own) && inheritedNow().includes(name) || own && name === 'subagent' ? { name } : undefined
         },
-        definitions: (scope?: object) => scope === preset ? inheritedNow().map(name => ({ name })) : [],
+        // DSH 0.2.1 lists visible tools with `schemas` only; later ones add `definitions`, which copies nothing.
+        [toolList]: (scope?: object) => scope === preset ? inheritedNow().map(name => ({ name })) : [],
         restrict: vi.fn((rule: { allow: string[] }) => {
           if (rule.allow.some(name => !inheritedNow().includes(name))) throw new Error('Restriction names a non-inherited tool')
           if (rule.allow.includes('mcp__playwright__boom')) throw new Error('registration failed')
@@ -1639,6 +1642,15 @@ describe('browser MCP tools for workers', () => {
     expect(restrictLog).toEqual(['restrict', 'lift'])
     await subagentOf('child-1', sessionId)
     expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'web_fetch', 'skill', ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
+  })
+  it('works with a DSH whose tool registry lists visible tools by schemas only', async () => {
+    toolList = 'schemas'
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT] }])
+    lateTools.push('mcp__playwright__late_tool')
+    emitChange(sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
   })
   it('attributes a tool by the servers that exist when the registry changes', async () => {
     browserConfig('{"servers":["playwright"]}')
