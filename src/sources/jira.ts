@@ -22,16 +22,16 @@ const JiraConfigSchema = z.object({
   jql: z.string().trim().default('assignee = currentUser() AND status = "In Progress"'),
   pollSeconds: z.number().int().min(30).max(3600).default(60),
   failuresBeforeError: z.number().int().min(1).max(20).default(3),
-  startDateField: z.string().trim().regex(/^(customfield_\d+|startdate)?$/, 'a field id such as customfield_12345').default(''),
+  startDateField: z.string().trim().regex(/^(customfield_\d+)?$/, 'a field id such as customfield_12345').default(''),
   startDateTimeZone: z.string().trim().default('UTC').refine(zone => { try { new Intl.DateTimeFormat('en', { timeZone: zone }); return true } catch { return false } }, 'an IANA time zone such as America/Toronto'),
 }).strict()
 export type JiraConfig = z.infer<typeof JiraConfigSchema>
 
 /** The issues matching the JQL at the last poll, with how often each came to match; undefined before the first poll. */
 const MATCHING = record<Record<string, { entries: number; present: boolean }>>('jira-matching')
-/** The Jira comment each outbound message became, by message ID, so a retried send does not post twice. */
 /** The issue Triggers whose start date was attempted, so a restart retries only one not yet attempted and none twice. */
 const START_DATE_DONE = family<true, [trigger: string]>('jira-start-date:')
+/** The Jira comment each outbound message became, by message ID, so a retried send does not post twice. */
 const SENT = family<string, [message: string]>('jira-sent:')
 
 /** Calls one tool of dsh-atlassian-plugin and returns its text; the plugin registers them once it is signed in. */
@@ -126,7 +126,7 @@ export function jiraKind(call: ReturnType<typeof atlassianCaller>, state: () => 
       { key: 'site', type: 'text', pattern: '[A-Za-z0-9.\\-]+', label: { zh: 'Jira 站点', en: 'Jira site' }, hint: { zh: '例如 example.atlassian.net', en: 'Such as example.atlassian.net' } },
       { key: 'cloudId', type: 'text', label: { zh: 'Cloud ID', en: 'Cloud ID' }, advanced: true, hint: { zh: '空着时用站点名。', en: 'Empty uses the site name.' } },
       { key: 'jql', type: 'text', label: { zh: 'JQL', en: 'JQL' }, hint: { zh: '问题每次进入这个查询的结果就是一次请求。第一次轮询时已在结果里的问题不算。', en: 'Each time an issue enters this query\'s results it is a request. Issues already in the results at the first poll do not count.' } },
-      { key: 'startDateField', type: 'text', advanced: true, label: { zh: '开始日期字段', en: 'Start date field' }, hint: { zh: '字段 ID，例如 customfield_12345。设置后，问题以 In Progress 进入 JQL 成为工单时，若该字段为空则写入今天。空着则不写。', en: 'A field id such as customfield_12345. When set, an issue that becomes a ticket by entering the JQL gets today in this field if it is empty. Empty writes nothing.' } },
+      { key: 'startDateField', type: 'text', advanced: true, label: { zh: '开始日期字段', en: 'Start date field' }, hint: { zh: '字段 ID，例如 customfield_12345。问题以 In Progress 进入 JQL 时，若该字段为空，则写入进入当天。空着则不写。', en: 'A field id such as customfield_12345. An issue that enters the JQL in status In Progress gets the day it entered in this field, if the field is empty. Empty writes nothing.' } },
       { key: 'startDateTimeZone', type: 'text', advanced: true, label: { zh: '开始日期时区', en: 'Start date time zone' }, hint: { zh: 'IANA 时区，例如 America/Toronto；默认 UTC。', en: 'An IANA time zone such as America/Toronto; default UTC.' } },
       { key: 'pollSeconds', type: 'number', advanced: true, min: 30, max: 3600, label: { zh: '轮询间隔 / 秒', en: 'Polling interval / seconds' } },
       { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' } },

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { atlassianCaller, pollJira, issueTrigger, pollComments } from '../src/sources/jira.ts'
+import { jiraKind, atlassianCaller, pollJira, issueTrigger, pollComments } from '../src/sources/jira.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 
 const config = { site: 'acme.atlassian.net', cloudId: '', jql: 'assignee = currentUser()', pollSeconds: 60, failuresBeforeError: 3, startDateField: '', startDateTimeZone: 'UTC' }
@@ -191,6 +191,12 @@ describe('Jira Source', () => {
       const ctx = { ...w.ctx, receive: async (t: { meta: { key: string } }) => { if (t.meta.key === 'PROJ-3') throw new Error('store is full'); return {} } } as unknown as typeof w.ctx
       await expect(pollJira(ctx, broken, on, undefined, line => failures.push(line))).rejects.toThrow('store is full')
       expect(failures).toEqual([expect.stringMatching(/start date of PROJ-2 not set/)])
+    })
+    it('accepts only a custom field id, or nothing, as the start date field', () => {
+      const { schema } = jiraKind(atlassianCaller({ get: () => undefined }), () => undefined)
+      expect(schema.safeParse({ startDateField: 'customfield_10001' }).success).toBe(true)
+      expect(schema.safeParse({ startDateField: 'startdate' }).success).toBe(false)
+      expect(schema.safeParse({ startDateTimeZone: 'Not/AZone' }).success).toBe(false)
     })
   })
 })
