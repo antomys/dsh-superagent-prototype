@@ -217,6 +217,16 @@ curl -s -X PUT -H 'x-orchestrator-request: 1' -H 'content-type: application/json
   -d "{\"value\": {\"enabled\": true, \"config\": {\"repository\": \"acme/widgets\", \"cli\": \"$HOME/.local/bin/gh-agent\"}}, \"revision\": $rev}"
 ```
 
+### Gemini on a ticket, GPT on the main Session
+
+Use a DSH model provider, not an Antigravity delegation tool. With the native `google` provider, the ticket's `worker-<ticketId>` Session owns the tool calls, applies the same worker restrictions as a GPT worker, and keeps its history for later inputs. No separate Gemini executor is needed.
+
+1. In DSH **Settings → Models → Add model provider → Third-party model provider**, choose `google` alongside the existing GPT provider. Enter the Gemini Developer API key in that form, or use the host's `GEMINI_API_KEY` reference. Keep credentials out of ticket text, chat, source control and worker prompts. Antigravity CLI sign-in is not a Gemini Developer API credential.
+2. Leave the DSH default and the Superagent **Eval** model on GPT. In the main Session, read `models` and `models/google` with `orchestrator_read`. Pick a listed model that the account is authorized to call. The installed catalog on DSH 0.2.2-rc.5 includes `gemini-4-neon`; a catalog entry does not verify account access.
+3. For one **new** ticket, pass `"worker_model": {"provider": "google", "model": "gemini-4-neon", "reasoningEffort": "high"}` in the `accept` decision to `orchestrator_route`. To default **new** workers to it, set only the **Execution** model instead. Do not copy Antigravity's `gemini-4-neon-high` CLI alias into the Google route or change existing Session selections.
+
+For a keyless local check on macOS/Linux, run `python3 scripts/check-gemini-worker.py` with `dsh` on `PATH`. It starts the installed ACP profile in a temporary DSH home, targets a loopback Google API fixture, and checks a real DSH read, denied write, and history replay after process exit. It neither contacts Google nor opens a ticket. For live verification, use a disposable authorized test ticket and workspace: check the worker's request header names `google/gemini-4-neon`, request a harmless read and a follow-up that depends on its result, and confirm the main Session stayed on GPT. Do not migrate a running ticket to test the route.
+
 ## Setup checks
 
 Setup uses the DeepSeek Harness subprocess service, as worker shells do. It removes environment variables whose names contain KEY, PASSWORD, SECRET or TOKEN.

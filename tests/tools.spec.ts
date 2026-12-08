@@ -1,5 +1,6 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { SessionId } from '@deepseek-ai/dsh-session'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
@@ -490,18 +491,21 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
 })
 
-it('starts an accepted ticket\'s worker on the model and effort the accept chose', async () => {
+it('selects Gemini for an accepted ticket without changing the orchestrator or the DSH default', async () => {
   const request = feishu('1', '@bot 修一下回归')
   h.runtime.receive(request); await h.runtime.idle()
-  const ensure = vi.spyOn(h.runtime.sessions, 'ensure')
-  const model = { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'low' }
+  const model = { provider: 'google', model: 'gemini-4-neon', reasoningEffort: 'low' }
   const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
     { kind: 'accept', trigger_id: request.id, title: 'Fix', worktree_name: 'fix-regression', acknowledgement: '收到。', worker_model: model },
   ] }) as { results: { ticket: { ticket_id: string } }[] }
   await h.runtime.idle()
   const ticket = h.runtime.store.tickets.get(results[0]!.ticket.ticket_id)!
   expect(ticket.model).toEqual(model)
-  expect(ensure).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'Fix', 'worker', model)
+  const worker = h.ctx.agents.get(SessionId(`worker-${ticket.id}`))!
+  const master = h.ctx.agents.get(SessionId(h.runtime.masterId))!
+  expect(worker.session.append).toHaveBeenCalledWith('model/selection', model)
+  expect(master.session.append).not.toHaveBeenCalledWith('model/selection', model)
+  expect(h.controller.selectModel).not.toHaveBeenCalled()
 })
 
 it('retries a failed ticket on the model the retry names, and keeps the ticket\'s model when it names none', async () => {
