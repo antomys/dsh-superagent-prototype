@@ -111,8 +111,11 @@ async function sourcePage(read: Read, source: string, fetch: () => Promise<unkno
 const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
+/** A worker Session's events, read without resuming it: through the session query, or the Session controller's `inspect` on a DSH older than 0.2.2. */
 async function transcript(host: ResourceHost, ticketId: string) {
-  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+  const id = workerSessionId(ticketId) as SessionId
+  const query = host.context.get('sessionQuery' as never) as { readSession(id: SessionId): Promise<{ events: unknown[] }> } | undefined
+  return (await (query ? query.readSession(id) : host.context.sessionController.inspect(id))).events as Awaited<ReturnType<Context['sessionController']['inspect']>>['events']
 }
 
 const ROUTES: readonly Route[] = [

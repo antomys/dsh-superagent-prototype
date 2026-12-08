@@ -489,3 +489,31 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
   expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
 })
+
+it('starts an accepted ticket\'s worker on the model and effort the accept chose', async () => {
+  const request = feishu('1', '@bot 修一下回归')
+  h.runtime.receive(request); await h.runtime.idle()
+  const ensure = vi.spyOn(h.runtime.sessions, 'ensure')
+  const model = { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'low' }
+  const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+    { kind: 'accept', trigger_id: request.id, title: 'Fix', worktree_name: 'fix-regression', acknowledgement: '收到。', worker_model: model },
+  ] }) as { results: { ticket: { ticket_id: string } }[] }
+  await h.runtime.idle()
+  const ticket = h.runtime.store.tickets.get(results[0]!.ticket.ticket_id)!
+  expect(ticket.model).toEqual(model)
+  expect(ensure).toHaveBeenCalledWith(expect.any(String), expect.any(String), 'Fix', 'worker', model)
+})
+
+it('retries a failed ticket on the model the retry names, and keeps the ticket\'s model when it names none', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const run = (args: unknown) => h.runTool(h.runtime.masterId, 'orchestrator_ticket_retry', args)
+  const ensure = vi.spyOn(h.runtime.sessions, 'ensure')
+  const model = { provider: 'claude-code-oauth', model: 'claude-haiku-5-5', reasoningEffort: 'low' }
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'Limit reached.' })
+  await run({ ticket_id: ticket.id, worker_model: model }); await h.runtime.idle()
+  expect(h.runtime.store.tickets.get(ticket.id)!.model).toEqual(model)
+  expect(ensure).toHaveBeenLastCalledWith(expect.any(String), expect.any(String), expect.any(String), 'worker', model)
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'The build broke.' })
+  await run({ ticket_id: ticket.id }); await h.runtime.idle()
+  expect(h.runtime.store.tickets.get(ticket.id)!.model).toEqual(model)
+})

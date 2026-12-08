@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Control dsh-superagent: start | stop | restart | status | sync.
+# Also callable as dsh-start, dsh-stop, dsh-restart, dsh-sync (symlinks; the name picks the command).
+# start and restart reapply local DSH patches first (add --no-patch to skip that), then build and run the current head of the
+# branch the service runs (DSH_SA_BRANCH, else the branch switch-build recorded, else the checked-out branch) through
+# switch-build, so they always run the actual code, never a stale or rolled-back lib/.
+# sync installs this checkout's scripts/dsh-sa and scripts/dsh-patches/ over the installed copies, then reapplies the patch.
+#
+# Install or update (copies, so a switch-build to a ref without these files keeps them working):
+#   scripts/dsh-sa sync
+set -euo pipefail
+
+CHECKOUT="${DSH_SA_CHECKOUT:-$HOME/src/dsh-superagent}"
+PROFILE="${DSH_SA_PROFILE:-superagent}"
+PATCH="${DSH_SA_PATCH:-$HOME/.dsh/patches/subagent-model-visibility.mjs}"
+BRANCH="${DSH_SA_BRANCH:-}"
+BIN="${DSH_SA_BIN:-$HOME/.local/bin}"
+usage() { echo "usage: dsh-sa {start|stop|restart|status|sync} [--no-patch]" >&2; exit 64; }
+
+# Copy src over dst when they differ; rename into place so a running copy of this script keeps reading the old file.
+install_file() {
+  local src=$1 dst=$2 mode=$3
+  if [[ -f $dst ]] && cmp -s "$src" "$dst"; then echo "unchanged: $dst"; return; fi
+  mkdir -p "$(dirname "$dst")"
+  install -m "$mode" "$src" "$dst.dsh-sa-tmp"
+  mv -f "$dst.dsh-sa-tmp" "$dst"
+  echo "installed: $dst"
+}
+
+case "$(basename -- "$0")" in
+  dsh-start) cmd=start ;;
+  dsh-stop) cmd=stop ;;
+  dsh-restart) cmd=restart ;;
+  dsh-sync) cmd=sync ;;
+  *) [[ $# -gt 0 ]] || usage; cmd="$1"; shift ;;
+esac
+case "$cmd" in
+  start|stop|restart|status|sync) ;;
+  *) usage ;;
+esac
+no_patch=0
+if [[ $# -eq 1 && $1 == --no-patch && ( $cmd == start || $cmd == restart ) ]]; then no_patch=1
+elif [[ $# -gt 0 ]]; then usage
+fi
+
+if [[ $cmd == sync ]]; then
+  src_sa="$CHECKOUT/scripts/dsh-sa"
+  src_patch="$CHECKOUT/scripts/dsh-patches/$(basename -- "$PATCH")"
+  [[ -f $src_sa && -f $src_patch ]] || { echo "$CHECKOUT has no scripts/dsh-sa or $src_patch (checked-out ref without them?)" >&2; exit 1; }
+  bash -n "$src_sa"
+  node --check "$src_patch"
+  echo "==> Installing from $CHECKOUT ($(git -C "$CHECKOUT" rev-parse --short HEAD 2>/dev/null || echo 'no git'))"
+  install_file "$src_patch" "$PATCH" 644
+  install_file "$src_sa" "$BIN/dsh-sa" 755
+  for name in dsh-start dsh-stop dsh-restart dsh-sync; do ln -sfn dsh-sa "$BIN/$name"; done
+  echo "==> Reapplying DSH patch"
+  node "$PATCH" || { echo "Patch failed. If an older version of an edit is present, reinstall DSH (npm i -g @deepseek-ai/dsh), then rerun dsh-sync." >&2; exit 1; }
+  echo "Done. A changed patch takes effect after dsh-restart."
+  exit 0
+fi
+
+if [[ ( $cmd == start || $cmd == restart ) && $no_patch == 0 ]]; then
+  echo "==> Reapplying DSH patch"
+  # Idempotent; exits 1 without writing when an upgrade changed the patched code.
+  node "$PATCH" || { echo "Patch failed (DSH upgraded?). Fix the patch or rerun with --no-patch." >&2; exit 1; }
+fi
+
+cd "$CHECKOUT"
+code=0
+launcher="$CHECKOUT/.artifacts/control/switch-build"
+if [[ $cmd == start || $cmd == restart ]]; then
+  if [[ -z $BRANCH ]]; then
+    read -r _ BRANCH < ".artifacts/control/profiles/$PROFILE/running" 2>/dev/null || true
+    [[ -n $BRANCH ]] || BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
+  fi
+fi
+if [[ ( $cmd == start || $cmd == restart ) && -n $BRANCH && -x $launcher ]]; then
+  echo "==> Building and running the head of $BRANCH ($(git rev-parse --short "refs/heads/$BRANCH" 2>/dev/null || echo '?'))"
+  "$launcher" --profile "$PROFILE" "$BRANCH" || code=$?
+else
+  echo "==> dsh-superagent $cmd"
+  scripts/dsh-superagent --profile "$PROFILE" "$cmd" || code=$?
+fi
+
+if [[ $cmd == stop ]]; then
+  if [[ $code == 0 ]]; then echo "Stopped."; else echo "Stop exited $code"; fi
+  exit $code
+fi
+
+log="$(ls -t .artifacts/dsh-superagent-$PROFILE-*.log 2>/dev/null | head -1 || true)"
+echo
+if [[ -n $log ]]; then
+  url="$(grep -Eo 'https?://[^[:space:]]*token=[^[:space:]]*' "$log" 2>/dev/null | tail -1 || true)"
+  [[ $code == 1 ]] || echo "GUI: ${url:-not found, see $log}"
+  echo "Log: $CHECKOUT/$log"
+else
+  echo "Log: none found in $CHECKOUT/.artifacts"
+fi
+case $code in
+  0) echo "Status: up" ;;
+  1) echo "Status: not running or not answering, read the log" ;;
+  2) echo "Status: running, but a part reports an error (restart won't fix it)" ;;
+  3) echo "Status: running, waiting for setup" ;;
+  *) echo "Status: exited $code" ;;
+esac
+exit $code

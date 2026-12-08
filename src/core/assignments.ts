@@ -1,7 +1,7 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
+import { busySinceReport, isMergeInput, latestAssignment, liveTicket, runningAssignment, tracksInputRead, unreadMergeIds, waitsForPerson } from './model.ts'
 import type { ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -49,24 +49,35 @@ export class Assignments extends EnginePart {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return
     ticket.undelivered = ticket.undelivered.filter(id => !inputIds.includes(id)); ticket.updatedAt = this.now()
-    runningAssignment(ticket)!.deliveredAt = ticket.updatedAt
+    // A merge sent before a block can finish flushing afterward. Its receipt is not a resumption of work.
+    const heldMerge = waitsForPerson(ticket) && inputIds.every(id => isMergeInput(ticket.inputs.find(input => input.id === id)))
+    if (!heldMerge) runningAssignment(ticket)!.deliveredAt = ticket.updatedAt
     for (const input of ticket.inputs) {
-      if (input.kind === 'trigger' && inputIds.includes(input.id)) { input.readAt ??= null; input.deliveredTo = assignmentId }
+      if (tracksInputRead(input) && inputIds.includes(input.id)) { input.readAt ??= null; input.deliveredTo = assignmentId }
     }
     delete ticket.delivery
     this.repo.tickets.save(ticket)
   }
-  /** Records when the worker's Session of an open ticket took `inputIds` into a step, from which its model reads them. */
-  read(ticketId: string, inputIds: string[]): void {
+  /** Records a step taking tracked Inputs or a direct human request to the worker. */
+  read(ticketId: string, inputIds: string[] | 'direct'): void {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
-    for (const input of ticket.inputs) if (input.kind === 'trigger' && inputIds.includes(input.id)) input.readAt ||= this.now()
+    let tookWork = inputIds === 'direct'
+    if (inputIds !== 'direct') for (const input of ticket.inputs) {
+      if (!tracksInputRead(input) || !inputIds.includes(input.id) || input.readAt) continue
+      input.readAt = this.now()
+      tookWork = true
+    }
+    const running = runningAssignment(ticket)
+    if (running && tookWork) running.workingOnInput = true
     this.repo.tickets.save(ticket)
   }
   turnEnded(ticketId: string, assignmentId: string): void {
     const ticket = this.running(ticketId, assignmentId)
     if (!ticket) return
-    runningAssignment(ticket)!.idleAt = this.now()
+    const running = runningAssignment(ticket)!
+    running.idleAt = this.now()
+    delete running.workingOnInput
     this.repo.tickets.save(ticket)
   }
   deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
@@ -76,23 +87,25 @@ export class Assignments extends EnginePart {
     this.repo.tickets.save(ticket)
   }
   /**
-   * Handles a running assignment interrupted by a host restart: restarts it with a recovery note unless its latest report is
-   * `waiting`, `ready`, `blocked`, or `failed` and no input was delivered after that report, in which case it keeps its
-   * session and flushes any waiting undelivered inputs.
+   * Restarts busy or unreported work with a recovery note, including a runnable worker with an unread merge. A settled
+   * worker that needs a person keeps its Assignment and its unread merge waits in the delivery queue.
    */
   interrupted(ticketId: string, assignmentId: string): void {
     const ticket = this.running(ticketId, assignmentId)
     const running = ticket && runningAssignment(ticket)
     if (!ticket || !running) return
-    const report = running.report
-    const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
-    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
-    if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
-    else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
+    const report = running.report, unread = unreadMergeIds(ticket, running)
+    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busySinceReport(running)
+    if (!settled || (unread.length && !waitsForPerson(ticket))) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
+    else {
+      const missing = unread.filter(id => !ticket.undelivered.includes(id))
+      if (missing.length) { ticket.undelivered.unshift(...missing); this.repo.tickets.save(ticket) }
+      if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
+    }
   }
   /**
    * Records a worker status report on an open ticket's current assignment, updating `attention`, `answers`, held automated
-   * inputs, and ending the ticket when `dropped` or when `ready` and not waiting on followed threads (`followsDone`).
+   * inputs, and ending the ticket when `dropped` or when `ready` with no unread merges or open followed work.
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question combined with a ready result or answer,
    * or a question/answer referencing a non-human or unreached trigger.
    */
@@ -107,10 +120,10 @@ export class Assignments extends EnginePart {
     }
     if (report.askedBy && !person(report.askedBy, true)) throw new UserError('notAsker')
     if (report.answers && !person(report.answers, false)) throw new UserError('notAnswerable')
-    const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
+    const running = runningAssignment(ticket), assignment = running ?? latestAssignment(ticket)
     if (!assignment) throw new UserError('unknownAssignment')
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
-    const at = this.now()
+    const at = this.now(), wasWaiting = waitsForPerson(ticket)
     const previous = ticket.attention
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
     const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
@@ -119,17 +132,31 @@ export class Assignments extends EnginePart {
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
-    assignment.report = { state: report.state, summary: report.summary, at }
+    // A report written before the worker saw a merge is progress, not readiness for the newly queued work.
+    const state = report.state === 'ready' && unreadMergeIds(ticket, running).length ? 'progress' : report.state
+    assignment.report = { state, summary: report.summary, at }
+    delete assignment.workingOnInput
     ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
-    if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
+    if (state === 'blocked' || state === 'failed') {
+      // Earlier acknowledgements can share this report's timestamp but cannot lift the new wait.
+      delete assignment.deliveredAt
+      ticket.undelivered = ticket.undelivered.filter(id => {
+        const input = ticket.inputs.find(item => item.id === id)
+        return !automatic(input) || isMergeInput(input)
+      })
+    }
     this.repo.tickets.save(ticket)
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
     // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.
-    const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
+    const outcome = state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : state === 'ready' ? ready : undefined
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
+    else if (wasWaiting && !waitsForPerson(ticket) && assignment.state === 'running'
+      && ticket.inputs.some(input => isMergeInput(input) && ticket.undelivered.includes(input.id))) {
+      this.options.executor.deliver(ticket, assignment)
+    }
     return this.require(ticketId)
   }
   /** The ticket, while it is open and `assignmentId` runs it. */

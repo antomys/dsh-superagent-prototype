@@ -1,7 +1,8 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
+import { isMergeInput, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, tracksInputRead, unreadMergeIds, waitsForPerson } from './model.ts'
+import type { WorkerModel } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
@@ -41,7 +42,7 @@ export class Tickets extends EnginePart {
     const primary = this.repo.triggers.get(evaluation.primary ?? triggerIds.at(-1)!)
     const origin = { triggerId: primary?.id ?? triggerIds[0]!, triggerIds }
     let ticket: Ticket = { id, title: outcome.title, decisionId, mandate, channels: [], assignments: [], inputs: [], undelivered: [],
-      createdAt: at, updatedAt: at, origin }
+      createdAt: at, updatedAt: at, origin, ...(outcome.model ? { model: outcome.model } : {}) }
     for (const triggerId of triggerIds) {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
@@ -55,12 +56,15 @@ export class Tickets extends EnginePart {
     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
   }
   /**
-   * Subscribes an open ticket to `thread` and records it in `ticket.follows` (`own` when opened by the ticket).
-   * @throws UserError when the ticket is unknown or has ended.
+   * Subscribes an open ticket to `thread` and records it in `ticket.follows` (`own` when opened by the ticket). An ended
+   * ticket a person did not stop is only subscribed, so a person's message there resumes it; it follows the thread once bound again while open.
+   * @throws UserError when the ticket is unknown or a person stopped it.
    */
   bind(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
-    if (!liveTicket(this.require(ticketId))) throw new UserError('ticketEnded')
+    const current = this.require(ticketId)
+    if (current.ended?.by === 'human') throw new UserError('ticketEnded')
     this.subscribe(ticketId, thread)
+    if (!liveTicket(current)) return this.require(ticketId)
     const ticket = this.require(ticketId)
     const followed = threadKey(thread)
     const follow = ticket.follows?.find(item => item.thread === followed)
@@ -71,8 +75,8 @@ export class Tickets extends EnginePart {
     return ticket
   }
   /**
-   * Record that a Thread open tickets follow closed, and end each one done with its Threads (see `followsDone`), unless its
-   * work has not finished (see `unfinished`); such work ends the ticket once it reports ready.
+   * Record the close for each open ticket that follows the Thread. End it only once `followsDone` holds and work has
+   * finished (see `unfinished`). A merge that leaves the ticket open reaches the worker as an Input.
    */
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
     const closed = threadKey(thread)
@@ -82,7 +86,13 @@ export class Tickets extends EnginePart {
       follow.closed = { at, outcome }
       this.repo.tickets.save(ticket)
       const done = this.followsDone(ticket)
-      if (!done || this.unfinished(ticket, at)) continue
+      const unfinished = this.unfinished(ticket, at, outcome === 'merged' || done?.outcome === 'merged')
+      if (outcome === 'merged' && (!done || unfinished)) {
+        this.addInput(ticket, { id: key('input', ticket.id, 'merged', closed, at), kind: 'note', verifiedMerge: true,
+          text: `Pull request ${closed} was merged. Finish any remaining post-merge work, then call orchestrator_report with state ready (or dropped if there is nothing to do). The ticket stays open until you report.`,
+          at: this.now() })
+      }
+      if (!done || unfinished) continue
       // Work resumed after the close and finished ends now.
       const resumed = Date.parse(latestAssignment(ticket)?.createdAt ?? '') > Date.parse(at)
       this.end(ticket.id, 'executor', done.outcome, resumed ? this.now() : done.at)
@@ -162,13 +172,15 @@ export class Tickets extends EnginePart {
     return this.require(ticketId)
   }
   /**
-   * Ends the stalled assignment of a retryable open ticket (`failed`, `blocked`, or failed input delivery) and starts a new one.
+   * Ends the stalled assignment of a retryable open ticket (`failed`, `blocked`, or failed input delivery) and starts a new one;
+   * `model`, when given, replaces the ticket's worker model from the new assignment on.
    * @throws UserError when the ticket is unknown or not retryable.
    */
-  retry(ticketId: string): Ticket {
+  retry(ticketId: string, model?: WorkerModel): Ticket {
     const ticket = this.require(ticketId)
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
+    if (model) ticket.model = model
     this.endAssignment(ticket, latest, 'retried')
     this.requeueUntaken(ticket, latest)
     const assignment = this.newAssignment(ticket)
@@ -234,9 +246,9 @@ export class Tickets extends EnginePart {
   addInput(ticket: Ticket, input: TicketInput): void {
     if (ticket.inputs.some(existing => existing.id === input.id)) return
     ticket.inputs.push(input); ticket.updatedAt = this.now()
-    // Hold back automated inputs while the worker is waiting on a person.
+    // A held merge stays queued until the worker can resume; other automated context goes into history only.
     const held = liveTicket(ticket) && automatic(input) && waitsForPerson(ticket)
-    if (!held) ticket.undelivered.push(input.id)
+    if (!held || isMergeInput(input)) ticket.undelivered.push(input.id)
     this.repo.tickets.save(ticket)
     if (!liveTicket(ticket) || held) return
     const running = runningAssignment(ticket), latest = latestAssignment(ticket)
@@ -326,12 +338,11 @@ export class Tickets extends EnginePart {
     this.options.executor.start(ticket, assignment)
   }
   /**
-   * Put back, ahead of what waits, the Trigger Inputs delivered to `replaced` that no step of its worker took: a cancel may
-   * have dropped them, or a step that claimed them was cut off, and the new Assignment's launch takes a copy still waiting
-   * in the Session out, so its delivery is the only one. An earlier end let go of what earlier Assignments left.
+   * Queue tracked Inputs that no step took: cancelling a step may have dropped the messages it claimed. A replacement
+   * Assignment removes any old copies still waiting in the Session before it starts.
    */
-  private requeueUntaken(ticket: Ticket, replaced: Assignment): void {
-    const untaken = ticket.inputs.filter(input => input.kind === 'trigger' && input.readAt === null && input.deliveredTo === replaced.id
+  private requeueUntaken(ticket: Ticket, interrupted: Assignment): void {
+    const untaken = ticket.inputs.filter(input => tracksInputRead(input) && input.readAt === null && input.deliveredTo === interrupted.id
       && !ticket.undelivered.includes(input.id))
     ticket.undelivered.unshift(...untaken.map(input => input.id))
   }
@@ -362,12 +373,14 @@ export class Tickets extends EnginePart {
     for (const assignment of stopping) this.options.executor.stop(ticket, assignment, reason ?? outcome)
   }
   /**
-   * Whether a ticket's work has not finished at a close at `at`: its worker took up a person's message the ticket decides and
-   * has not reported other than progress, or ended a turn, since its Session took that message into a step, or work resumed
-   * after the close, whose Assignment started after it, has no ready report or Input arrived after that report; a Policy
-   * change asks for no work.
+   * A merge needs a current ready report, with no newer work or unread merge for its worker.
+   * Any close still defers to taken-up work and to work resumed since the close that has not reported ready or has received
+   * Inputs since that report.
    */
-  private unfinished(ticket: Ticket, at: string): boolean {
+  private unfinished(ticket: Ticket, at: string, requireReady: boolean): boolean {
+    if (requireReady && (latestReport(ticket)?.state !== 'ready'
+      || ticket.assignments.some(assignment => assignment.state !== 'ended' && (!assignment.report || assignment.workingOnInput))
+      || unreadMergeIds(ticket, runningAssignment(ticket)).length > 0)) return true
     const until = readUntil(ticket, false)
     const taken = this.triggersOf(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger' && !readBefore(input, until) ? [input.id] : []))
       .some(trigger => this.owners(trigger).includes(ticket.id) && this.takenUp(ticket, trigger))

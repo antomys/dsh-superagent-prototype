@@ -32,12 +32,20 @@ export const KV = {
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id') },
   /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
-  sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
+  sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
+    /** A Session created under the id of a deleted, archived one, whose stale archive entry still has to be cleared. */
+    unarchive: family<true, [session: string]>('session-unarchive:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },
   /** Per-Source resolved display names mapping a named ID (such as a Feishu chat ID) to its display name. */
   sources: { labels: family<Record<string, string>, [source: string]>('source-labels:') },
+  /**
+   * Jira Source: the Jira comment each message the plugin posted became, by message ID; and the comments a worker posted, by
+   * Jira site (compared without case, scheme or trailing slash, as the worker guard does) and comment ID. Neither is a person's.
+   */
+  jira: { sent: family<string, [message: string]>('jira-sent:'),
+    worker: family<true, [site: string, comment: string]>('jira-worker:', (site, comment) => site.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '') + '|' + comment) },
   /**
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;
    * per-stream cursor, start times by kind, and ETag; default-branch CI state; and per-PR CI fingerprint and revision (`revision`

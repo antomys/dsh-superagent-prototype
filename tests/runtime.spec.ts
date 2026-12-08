@@ -22,7 +22,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { UserError, isMergeInput, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
@@ -47,6 +47,11 @@ let sections: Map<string, Section>
 type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
 let guards: Map<string, Guard>
 let restricts: Map<string, unknown[]>
+let lateTools: string[]
+let mcpServers: string[]
+let onlyFor: Record<string, string[]>
+let restrictLog: string[]
+let toolList: 'definitions' | 'schemas'
 type HttpHandler = (req: unknown, res: unknown) => Promise<void>
 let http: HttpHandler
 async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
@@ -158,14 +163,21 @@ beforeEach(async () => {
   sections = new Map()
   guards = new Map()
   restricts = new Map()
+  lateTools = []
+  onlyFor = {}
+  mcpServers = ['playwright', 'playwright-2', 'playwright-x', 'other']
+  restrictLog = []
+  toolList = 'definitions'
   deliveries = vi.fn()
   controller = {
     create: vi.fn(async ({ sessionId, agentPreset }) => {
-      if (agents.has(sessionId)) return
+      if (agents.has(sessionId)) return { sessionId }
       const agentCtx = new Context()
       const preset = {}
-      const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
-        'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+      const base = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
+        'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit',
+        'mcp__playwright__browser_navigate', 'mcp__playwright-2__browser_click', 'mcp__playwright-x__other', 'mcp__other__tool']
+      const inheritedNow = () => [...base, ...lateTools, ...onlyFor[sessionId] ?? []]
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -173,11 +185,16 @@ beforeEach(async () => {
         // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
         get: (name: string, scope?: object) => {
           const own = scope === agents.get(sessionId)
-          return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
+          return (scope === preset || own) && inheritedNow().includes(name) || own && name === 'subagent' ? { name } : undefined
         },
+        // DSH 0.2.1 lists visible tools with `schemas` only; later ones add `definitions`, which copies nothing.
+        [toolList]: (scope?: object) => scope === preset ? inheritedNow().map(name => ({ name })) : [],
         restrict: vi.fn((rule: { allow: string[] }) => {
-          if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
-          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
+          if (rule.allow.some(name => !inheritedNow().includes(name))) throw new Error('Restriction names a non-inherited tool')
+          if (rule.allow.includes('mcp__playwright__boom')) throw new Error('registration failed')
+          restrictLog.push('restrict')
+          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule])
+          return () => { restrictLog.push('lift'); restricts.set(sessionId, restricts.get(sessionId)!.filter(item => item !== rule)) }
         }),
         guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
@@ -197,13 +214,14 @@ beforeEach(async () => {
       })
       agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
       bindScopeParent(agents.get(sessionId)!, preset)
+      return { sessionId }
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
     prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
     inspect: vi.fn(async () => ({ events: [] })),
   }
   jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service, mcpManager: { list: () => mcpServers.map(name => ({ name })) } }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
@@ -214,7 +232,7 @@ beforeEach(async () => {
   runtime.store.saveSettings({ ...runtime.store.settings(), policy: { ...runtime.store.settings().policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } }, eval: { ...runtime.store.settings().eval, mode: 'auto' }, sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT() } }, feishu: { enabled: true, config: { cli: BOT(), chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
   deliveries.mockClear()
 })
-afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+afterEach(async () => { process.env.DSH_SUPERAGENT_BROWSER_TOOLS = '/nonexistent/browser-tools.json'; expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
 
 it('relays an explicit member mention as a candidate and creates the ticket, acknowledgement, subscription and worker on accept', async () => {
   const { trigger, ticket, sessionId } = await acceptedTicket()
@@ -674,7 +692,7 @@ it('retries only a failed, blocked or undelivered ticket with a new assignment, 
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'LlmError: offline' })
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(true)
   // A person may continue a failed worker in its Session; only an ended Ticket locks its tools.
-  expect(guards.get(`worker-${ticket.id}`)!()).toBeUndefined()
+  expect(guards.get(`worker-${ticket.id}`)!({ name: 'read', arguments: {} })).toBeUndefined()
   const retried = await runtime.engine.retryTicket(ticket.id)
   await runtime.idle()
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(false)
@@ -972,12 +990,12 @@ it('runs setup again while the Feishu bot check failed, and restores the process
 
 it('writes worker shims and the agent environment from the configuration only, and restores the environment on stop', async () => {
   const bin = join(directory, 'worker-bin')
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'glab', 'lark-cli'])
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain(`exec '${BOT()}'`)
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, blockedCommands: ['personal-gh'] } })
   const next = await restart({}, { feishu: null })
   await next.ready
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'glab', 'lark-cli', 'personal-gh'])
   expect(readFileSync(join(bin, 'personal-gh'), 'utf8')).toContain('personal-gh is blocked in this installation; use gh, which acts as agent-bot.')
   expect(readFileSync(join(bin, 'lark-cli'), 'utf8')).toContain('lark-cli is unavailable: this installation has no Feishu bot.')
   expect(readFileSync(join(bin, 'gh'), 'utf8')).toContain(`exec '${AGENT()}'`)
@@ -1004,9 +1022,9 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   const bin = join(directory, 'worker-bin')
   const save = (blockedCommands: string[]) => runtime.settings.save('executor', { ...runtime.store.settings().executor, blockedCommands }, runtime.store.blockRevision('executor'), 'panel')
   expect(await save(['personal-gh'])).toMatchObject({ saved: true, restarting: false })
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli', 'personal-gh'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'glab', 'lark-cli', 'personal-gh'])
   await save([])
-  expect(readdirSync(bin).sort()).toEqual(['gh', 'lark-cli'])
+  expect(readdirSync(bin).sort()).toEqual(['gh', 'glab', 'lark-cli'])
   // The commands workers need cannot be blocked.
   await expect(save(['gh'])).rejects.toThrow()
   expect(restarts).not.toHaveBeenCalled()
@@ -1417,27 +1435,57 @@ it('releases the database and the state directory lock when it fails to start, s
   expect(runtime.store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
 })
 
-it('tells the conversation that the PR merged when work a restart recovered ends with it later', async () => {
+it('keeps post-merge work open when the host restarts between two PR merges', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
-  // The host restarted with the worker mid-work: its Assignment starts again with a recovery note.
-  const before = runtime.store.tickets.get(ticket.id)!
-  runtime.engine.assignmentInterrupted(ticket.id, runningAssignment(before)!.id)
-  await runtime.idle()
-  expect(runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
-  // The PR merged before the restart; the recovered work goes on, and nothing is said yet.
-  const merged = { number: 42, state: 'closed', merged: true, merged_at: before.assignments[0]!.createdAt, html_url: 'https://github.com/acme/widgets/pull/42',
-    user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/x', repo: { full_name: 'acme/widgets' } } }
-  await observePull(runtime.context(githubKind), merged)
-  expect(runtime.store.tickets.get(ticket.id)).not.toHaveProperty('ended')
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'PRs open', pr_number: 41 })
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'PRs open', pr_number: 42 })
+  const merge = (number: number) => observePull(runtime.context(githubKind), { number, state: 'closed', merged: true,
+    merged_at: new Date().toISOString(), html_url: `https://github.com/acme/widgets/pull/${number}`,
+    user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/x', repo: { full_name: 'acme/widgets' } } })
+  await merge(41)
+  expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  const next = await restart()
+  await next.ready; await next.idle()
+  expect(next.store.tickets.get(ticket.id)).toMatchObject({ follows: [
+    { thread: 'github:41', closed: { outcome: 'merged' } }, { thread: 'github:42', own: true },
+  ] })
+  expect(next.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
+  await merge(42)
+  await next.idle()
+  expect(next.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  expect(relays(sessionId)).toContainEqual({ text: expect.stringMatching(/github:42.*merged/) })
+  expect(next.store.threads.get('github:42')?.subscriptions).toEqual([ticket.id])
   const id = key('pr-terminal', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged')
-  expect(runtime.store.replyStatus(id)).toBeUndefined()
-  // Its ready report ends the ticket with the PR, and the conversation hears of the merge once.
+  expect(next.store.replyStatus(id)).toBeUndefined()
+  const merges = next.store.tickets.get(ticket.id)!.inputs.filter(isMergeInput)
+  expect(merges.map(input => input.readAt)).toEqual([null, null])
+  next.engine.inputsRead(ticket.id, merges.map(input => input.id))
   await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Recovered and verified' })
-  expect(runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
-  expect(runtime.store.replyStatus(id)).toBeDefined()
-  // The report that ended the ticket was the worker's own: its turn is not cancelled inside that tool call.
-  expect(agents.get(sessionId)!.cancel).not.toHaveBeenCalled()
+  expect(next.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
+  expect(next.store.replyStatus(id)).toBeDefined()
+})
+
+it('recovers a merge read from session history when the host stopped before saving the read receipt', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const pr = { source: 'github', id: '42' }
+  runtime.engine.bindThread(ticket.id, pr, true)
+  runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
+  await runtime.idle()
+  // The Session saved the input it took, but the Engine did not receive its read event before the stop.
+  const [message] = agents.get(sessionId)!.inbox.nextStep.splice(0)
+  expect(message).toBeDefined()
+  expect(runtime.store.tickets.get(ticket.id)!.inputs.find(isMergeInput)?.readAt).toBeNull()
+  const persistence = (runtime as unknown as { ctx: Context }).ctx.sessionPersistence
+  vi.spyOn(persistence, 'open').mockImplementation(async id => ({
+    read: async (offset: number) => ({ events: id === sessionId && offset === 0 ? [{ type: 'user/message', data: message }] : [] }),
+    [Symbol.asyncDispose]: async () => {},
+  } as never))
+
+  const next = await restart()
+  await next.ready; await next.idle()
+  expect(relays(sessionId).filter(item => typeof item.text === 'string' && item.text.includes('github:42 was merged'))).toHaveLength(1)
+  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Merge verified' })
+  expect(next.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
 })
 
 it('restarts a worker that was mid-work when the host stopped with the recovery note, and records no end of its turn', async () => {
@@ -1557,13 +1605,148 @@ it('reads the main Session\'s preset from a registry with or without presetForSe
 
 it('refuses an ended ticket\'s worker its tools, and restricts the main Session to the tools it may use', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  expect(guards.get(sessionId)!()).toBeUndefined()
+  expect(guards.get(sessionId)!({ name: 'read', arguments: {} })).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
-  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }])
+  expect(guards.get(sessionId)!({ name: 'read', arguments: {} })).toBe('Ticket ended; new work needs a new authorized ticket')
+  // The main Session also keeps the delegation and schedule tools the profile has (operator choice, see cordis.patch.yml).
+  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', 'schedule_create'] }])
   // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
   // the worker slots, reach other Sessions or edit documents, whenever they were registered.
   expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+})
+
+describe('browser MCP tools for workers', () => {
+  const browserConfig = (content?: string) => {
+    const file = join(directory, 'browser-tools.json')
+    if (content !== undefined) writeFileSync(file, content)
+    process.env.DSH_SUPERAGENT_BROWSER_TOOLS = file
+  }
+  const BASE = ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill']
+  const BROWSER = ['mcp__playwright__browser_navigate', 'mcp__playwright-2__browser_click']
+  const subagentOf = async (id: string, parent: string) => {
+    await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: id })
+    const agent = agents.get(id)! as unknown as { session: { header: { parentSession?: string } } }
+    agent.session.header = { parentSession: parent }
+    await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent } as never)
+  }
+  it('lets a worker and its subagent use every tool of a configured server, and no other MCP tool', async () => {
+    browserConfig('{"servers":["playwright","playwright-2"]}')
+    const { sessionId } = await acceptedTicket()
+    await subagentOf('child-1', sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...BROWSER] }])
+    expect(restricts.get('child-1')).toEqual([{ allow: [...BASE, ...BROWSER] }])
+  })
+  const PLAYWRIGHT = ['mcp__playwright__browser_navigate']
+  it('does not grant a tool another existing server owns by its longer name, and grants the listed server\'s own double-underscore tool', async () => {
+    mcpServers.push('playwright__admin', 'playwright_')
+    lateTools.push('mcp__playwright__admin__click', 'mcp__playwright___click', 'mcp__playwright__tab__close')
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT, 'mcp__playwright__tab__close'] }])
+  })
+  it('grants the tools of configured servers whose names extend another\'s', async () => {
+    mcpServers.push('playwright__admin', 'playwright_')
+    lateTools.push('mcp__playwright__admin__click', 'mcp__playwright___click', 'mcp__playwright__tab__close')
+    browserConfig('{"servers":["playwright__admin","playwright_"]}')
+    const { sessionId } = await acceptedTicket()
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, 'mcp__playwright__admin__click', 'mcp__playwright___click'] }])
+  })
+  it('restricts a descendant of any depth, with the worker\'s guard', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { ticket, sessionId } = await acceptedTicket()
+    let parent = sessionId
+    for (let depth = 1; depth <= 12; depth++) { await subagentOf(`deep-${depth}`, parent); parent = `deep-${depth}` }
+    expect(restricts.get('deep-12')).toEqual([{ allow: [...BASE, ...PLAYWRIGHT] }])
+    runtime.engine.stopTicket(ticket.id)
+    expect(guards.get('deep-12')!({ name: 'read', arguments: {} })).toBe('Ticket ended; new work needs a new authorized ticket')
+  })
+  const emitChange = (id: string) => ((agents.get(id) as unknown as { ctx: unknown }).ctx as unknown as { emit(name: string): void }).emit('tools/change')
+  it('grants a tool of a configured server that connects after the worker started, and no other late tool', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    lateTools.push('mcp__playwright__late_tool', 'mcp__other__late', 'web_fetch')
+    restrictLog.length = 0
+    emitChange(sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
+    // The new restriction is in place before the old is lifted; a later child takes the work tools its own preset has at its start.
+    expect(restrictLog).toEqual(['restrict', 'lift'])
+    await subagentOf('child-1', sessionId)
+    expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'web_fetch', 'skill', ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
+  })
+  it('works with a DSH whose tool registry lists visible tools by schemas only', async () => {
+    toolList = 'schemas'
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT] }])
+    lateTools.push('mcp__playwright__late_tool')
+    emitChange(sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
+  })
+  it('attributes a tool by the servers that exist when the registry changes', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    mcpServers.push('playwright__admin')
+    lateTools.push('mcp__playwright__admin__click')
+    emitChange(sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT] }])
+  })
+  it('gives each subagent the work tools its own preset has', async () => {
+    const { sessionId } = await acceptedTicket()
+    onlyFor['child-1'] = ['web_fetch']
+    await subagentOf('child-1', sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: BASE }])
+    expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'web_fetch', 'skill'] }])
+  })
+  it('renews the restriction after a work tool unregisters, without adding a new work tool', async () => {
+    lateTools.push('web_fetch')
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    lateTools.splice(0, 1, 'mcp__playwright__late_tool', 'glob')
+    emitChange(sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT, 'mcp__playwright__late_tool'] }])
+  })
+  it('keeps the worker restricted when a renewed restriction cannot be installed', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    lateTools.push('mcp__playwright__boom')
+    emitChange(sessionId)
+    expect(restricts.get(sessionId)).toEqual([{ allow: [...BASE, ...PLAYWRIGHT] }])
+  })
+  it('gives later children the servers the worker started with, not a server added to the file since', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    const { sessionId } = await acceptedTicket()
+    browserConfig('{"servers":["playwright","playwright-2"]}')
+    await subagentOf('child-1', sessionId)
+    expect(restricts.get('child-1')).toEqual([{ allow: [...BASE, ...PLAYWRIGHT] }])
+  })
+  it('keeps the main Session\'s tools unchanged', async () => {
+    browserConfig('{"servers":["playwright"]}')
+    await acceptedTicket()
+    expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill', 'schedule_create'] }])
+  })
+  it('changes nothing without a config file, or with no server', async () => {
+    browserConfig()
+    const first = await acceptedTicket()
+    expect(restricts.get(first.sessionId)).toEqual([{ allow: BASE }])
+  })
+  it('changes nothing for an empty server list', async () => {
+    browserConfig('{"servers":[]}')
+    const { sessionId } = await acceptedTicket()
+    expect(restricts.get(sessionId)).toEqual([{ allow: BASE }])
+  })
+})
+
+it('gives a worker the antigravity_delegate tool when the profile has it', async () => {
+  lateTools.push('antigravity_delegate')
+  const { sessionId } = await acceptedTicket()
+  expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill', 'antigravity_delegate'] }])
+})
+
+it('gives a worker the Gemini subagent tools when the profile has them', async () => {
+  lateTools.push('antigravity_delegate', 'gemini_neon', 'gemini_hydrogen')
+  const { sessionId } = await acceptedTicket()
+  expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill',
+    'antigravity_delegate', 'gemini_neon', 'gemini_hydrogen'] }])
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
@@ -1718,9 +1901,9 @@ it('gives a subagent of a worker only the worker\'s work tools, and none once th
   child.session.header = { parentSession: sessionId }
   await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
   expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
-  expect(guards.get('child-1')!()).toBeUndefined()
+  expect(guards.get('child-1')!({ name: 'read', arguments: {} })).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('child-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
+  expect(guards.get('child-1')!({ name: 'read', arguments: {} })).toBe('Ticket ended; new work needs a new authorized ticket')
   // Another Session's subagent is left as it is.
   await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-2' })
   const other = agents.get('child-2')! as unknown as { session: { header: { parentSession?: string } } }
@@ -1741,7 +1924,29 @@ it('gives a subagent of a worker\'s subagent the same work tools and guard', asy
   }
   expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('grandchild-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
+  expect(guards.get('grandchild-1')!({ name: 'read', arguments: {} })).toBe('Ticket ended; new work needs a new authorized ticket')
+})
+
+it('records the Jira comment a worker or its subagent posted as the plugin\'s own, and none a failed call, an edit or another tool made', async () => {
+  const { sessionId } = await acceptedTicket()
+  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-1' })
+  const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
+  child.session.header = { parentSession: sessionId }
+  await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
+  const call = (name: string, args: unknown = {}) => ({ name, arguments: args })
+  const answer = (text: string, isError = false) => ({ isError, content: [{ type: 'text', text }], value: { content: [{ type: 'text', text }] } })
+  const add = 'mcp__atlassian__addCommentToJiraIssue'
+  const emit = (id: string, execution: unknown, result: unknown) => (agents.get(id)! as unknown as { ctx: { emit(...args: unknown[]): void } }).ctx.emit('tools/result', execution, result)
+  const on = (site: string, args: Record<string, unknown> = {}) => call(add, { cloudId: site, issueIdOrKey: 'ABC-1', commentBody: 'hi', ...args })
+  // The marker is keyed by the site the call named, not by the Jira site the settings name when the result arrives.
+  runtime.store.saveSettings({ ...runtime.store.settings(), sources: { ...runtime.store.settings().sources, jira: { enabled: true, config: { site: 'site-b.atlassian.net' } } } } as never)
+  emit(sessionId, on('Site-A.Atlassian.net/'), answer('{"id":"501"}'))
+  emit('child-1', on('site-a.atlassian.net'), answer('{"id":"502"}'))
+  emit(sessionId, on('site-a.atlassian.net'), answer('{"id":"503"}', true))
+  emit(sessionId, on('site-a.atlassian.net', { commentId: '505' }), answer('{"id":"505"}'))
+  emit(sessionId, call('mcp__atlassian__transitionJiraIssue', { cloudId: 'site-a.atlassian.net' }), answer('{"id":"504"}'))
+  emit(sessionId, call(add, {}), answer('{"id":"506"}'))
+  expect(runtime.store.keys(KV.jira.worker).sort()).toEqual([KV.jira.worker('site-a.atlassian.net', '501'), KV.jira.worker('site-a.atlassian.net', '502')])
 })
 
 it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {

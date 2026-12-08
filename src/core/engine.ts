@@ -1,7 +1,7 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger, WorkerModel } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -49,15 +49,15 @@ export class Engine {
   /**
    * A Source's request to make an open ticket follow one of its Threads, such as a pull request's, `own` when the ticket
    * opened it: the ticket subscribes to it, and a ready report ends it only once `followsDone` holds (see `Tickets.followsDone`).
-   * @throws UserError when the ticket is unknown or has ended.
+   * An ended ticket a person did not stop is only subscribed (see `Tickets.bind`).
+   * @throws UserError when the ticket is unknown or a person stopped it.
    */
   bindThread(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
     return this.repo.atomic(() => this.tickets.bind(ticketId, thread, own))
   }
   /**
-   * A Source's fact that a Thread closed, such as its pull request's merge, at the time it happened. An open ticket that
-   * follows it ends once it is done with the Threads it follows, unless work resumed since the close has not finished, or
-   * its worker took up a person's message the ticket decides after its latest report.
+   * Record a verified Thread close. An open ticket still needs to finish its followed Threads and any resumed or taken-up
+   * work. A merge also needs a ready report for current work; if it leaves the ticket open, the worker gets an Input.
    */
   threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
     // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.
@@ -160,10 +160,10 @@ export class Engine {
   stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
   /**
    * A person retries a ticket whose worker reported failed or blocked (or whose input delivery failed): the stalled
-   * Assignment ends and a new one starts under the same Mandate.
+   * Assignment ends and a new one starts under the same Mandate, on `model` when given.
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
-  retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+  retryTicket(ticketId: string, model?: WorkerModel): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId, model)) }
 
   // The Executor
 
@@ -182,11 +182,11 @@ export class Engine {
     this.repo.atomic(() => { this.assignments.delivered(ticketId, assignmentId, inputIds) })
   }
   /**
-   * The Executor's fact that the worker's Session of an open ticket took the messages that carried Inputs into a step, from
-   * which its model reads them: a report or the end of a turn after that counts them as read at the ticket's end.
+   * The Executor's fact that a worker step took the tracked Inputs or a direct human request into the Session. A later
+   * report or turn end counts tracked messages as read at the ticket's end.
    * @throws UserError when the ticket is unknown.
    */
-  inputsRead(ticketId: string, inputIds: string[]): void {
+  inputsRead(ticketId: string, inputIds: string[] | 'direct'): void {
     this.repo.atomic(() => { this.assignments.read(ticketId, inputIds) })
   }
   /** The Executor's fact that a turn of the worker of the Assignment that runs the ticket ended, after a report too. */
@@ -231,16 +231,15 @@ export class Engine {
    * Record a report on an open ticket's current Assignment. Its question for a person (`attention`) is asked, kept, or
    * cleared (`null` or a `ready` report), and a replaced attention question whose reply has not been sent yet is withdrawn
    * from the outbox. A `blocked` or `failed` report holds back automated inputs until a human message arrives. A `dropped`
-   * report ends the ticket, and a `ready` report ends it: `completed` without followed Threads, else with the `followsDone`
-   * outcome once `followsDone` holds.
+   * report ends the ticket. `ready` is recorded as `progress` while a merge is unread; otherwise it ends the ticket as
+   * `completed` without followed Threads or with the `followsDone` outcome once the followed work is closed.
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question that comes with a ready result or an
    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
    */
   report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
   /**
-   * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
-   * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
-   * Session and state and gets the Inputs that wait for it.
+   * Reconciles an Assignment interrupted by a host restart. Busy or unreported work, including a runnable worker with
+   * an unread merge, restarts with a recovery note; settled work keeps its Assignment and its queued Inputs.
    */
   assignmentInterrupted(ticketId: string, assignmentId: string): void {
     this.repo.atomic(() => { this.assignments.interrupted(ticketId, assignmentId) })
