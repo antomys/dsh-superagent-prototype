@@ -1,21 +1,31 @@
 #!/usr/bin/env bash
-# Control dsh-superagent: start | stop | restart | status | sync.
+# Control dsh-superagent: start | stop | restart | status | check | sync.
 # Also callable as dsh-start, dsh-stop, dsh-restart, dsh-sync (symlinks; the name picks the command).
-# start and restart reapply local DSH patches first (add --no-patch to skip that), then build and run the current head of the
-# branch the service runs (DSH_SA_BRANCH, else the branch switch-build recorded, else the checked-out branch) through
-# switch-build, so they always run the actual code, never a stale or rolled-back lib/.
-# sync installs this checkout's scripts/dsh-sa and scripts/dsh-patches/ over the installed copies, then reapplies the patch.
+# start and restart reapply local DSH patches first (add --no-patch to skip that), rebuild the companion plugin
+# dsh-superagent-plus when the profile links it, then build and run the current head of the branch the service runs
+# (DSH_SA_BRANCH, else the branch switch-build recorded, else the checked-out branch) through switch-build, so they always
+# run the actual code, never a stale or rolled-back lib/. Afterwards they check that the plugin found dsh-superagent's
+# plugin hooks, and say so when it did not.
+# check reports, without restarting anything, whether the branch that would run and the running service carry the hooks.
+# sync installs this checkout's scripts/dsh-sa and scripts/dsh-patches/ over the installed copies, then reapplies the patch;
+# it refuses to install an older dsh-sa than the installed one (add --force to do it anyway).
+# Run from inside a DSH Session (its shell has DSH_SESSION_ID), start, stop and restart go on in a detached tmux session,
+# because the restart stops the DSH that runs the shell, and with it this script.
 #
 # Install or update (copies, so a switch-build to a ref without these files keeps them working):
 #   scripts/dsh-sa sync
 set -euo pipefail
 
+# Raise when the script changes; sync never replaces an installed copy with a lower one without --force.
+DSH_SA_VERSION=2
 CHECKOUT="${DSH_SA_CHECKOUT:-$HOME/src/dsh-superagent}"
 PROFILE="${DSH_SA_PROFILE:-superagent}"
 PATCH="${DSH_SA_PATCH:-$HOME/.dsh/patches/subagent-model-visibility.mjs}"
 BRANCH="${DSH_SA_BRANCH:-}"
 BIN="${DSH_SA_BIN:-$HOME/.local/bin}"
-usage() { echo "usage: dsh-sa {start|stop|restart|status|sync} [--no-patch]" >&2; exit 64; }
+URL="${DSH_SUPERAGENT_URL:-http://127.0.0.1:3082}"
+PROFILE_DIR="${DSH_HOME:-$HOME/.dsh}/profiles/$PROFILE"
+usage() { echo "usage: dsh-sa {start|stop|restart|status|check|sync} [--no-patch] [--force]" >&2; exit 64; }
 
 # Copy src over dst when they differ; rename into place so a running copy of this script keeps reading the old file.
 install_file() {
@@ -26,6 +36,8 @@ install_file() {
   mv -f "$dst.dsh-sa-tmp" "$dst"
   echo "installed: $dst"
 }
+# The DSH_SA_VERSION a dsh-sa file declares, 0 when it declares none.
+version_of() { sed -n 's/^DSH_SA_VERSION=\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -1 | grep . || echo 0; }
 
 case "$(basename -- "$0")" in
   dsh-start) cmd=start ;;
@@ -35,12 +47,32 @@ case "$(basename -- "$0")" in
   *) [[ $# -gt 0 ]] || usage; cmd="$1"; shift ;;
 esac
 case "$cmd" in
-  start|stop|restart|status|sync) ;;
+  start|stop|restart|status|check|sync) ;;
   *) usage ;;
 esac
-no_patch=0
-if [[ $# -eq 1 && $1 == --no-patch && ( $cmd == start || $cmd == restart ) ]]; then no_patch=1
-elif [[ $# -gt 0 ]]; then usage
+no_patch=0 force=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-patch) [[ $cmd == start || $cmd == restart ]] || usage; no_patch=1 ;;
+    --force) [[ $cmd == sync ]] || usage; force=1 ;;
+    *) usage ;;
+  esac
+done
+
+# Inside a DSH Session the restart would stop the DSH running this shell, and this script with it, halfway. Go on in a
+# detached tmux session of its own (not dsh-<profile>, which the restart replaces), without the Session's DSH_* variables.
+if [[ -n ${DSH_SESSION_ID:-} && ( $cmd == start || $cmd == stop || $cmd == restart ) ]]; then
+  command -v tmux >/dev/null || { echo "Run $cmd from a terminal outside DSH: tmux is not on PATH to detach it." >&2; exit 1; }
+  mkdir -p "$CHECKOUT/.artifacts"
+  log="$CHECKOUT/.artifacts/dsh-sa-$cmd-$(date +%Y%m%d-%H%M%S).log"
+  unset_dsh=(); while IFS= read -r name; do unset_dsh+=(-u "$name"); done < <(env | sed -n 's/^\(DSH_[A-Za-z0-9_]*\)=.*/\1/p')
+  self="$(cd "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+  # dsh-start, dsh-stop and dsh-restart take their command from their name; dsh-sa takes it as its first argument.
+  case "$(basename -- "$0")" in dsh-start|dsh-stop|dsh-restart) again=("$self" "$@") ;; *) again=("$self" "$cmd" "$@") ;; esac
+  tmux new-session -d -s "dsh-sa-$cmd-$$" -c "$CHECKOUT" "$(printf '%q ' env "${unset_dsh[@]}" -u TMUX -u TMUX_PANE "${again[@]}") > $(printf '%q' "$log") 2>&1"
+  echo "Running $cmd detached from this DSH Session (tmux session dsh-sa-$cmd-$$); this Session may stop with DSH."
+  echo "Follow it with: tail -f $log"
+  exit 0
 fi
 
 if [[ $cmd == sync ]]; then
@@ -49,6 +81,12 @@ if [[ $cmd == sync ]]; then
   [[ -f $src_sa && -f $src_patch ]] || { echo "$CHECKOUT has no scripts/dsh-sa or $src_patch (checked-out ref without them?)" >&2; exit 1; }
   bash -n "$src_sa"
   node --check "$src_patch"
+  have=$(version_of "$BIN/dsh-sa") new=$(version_of "$src_sa")
+  if (( new < have && force == 0 )); then
+    echo "$src_sa is version $new, older than the installed $BIN/dsh-sa ($have): the checkout is on an older ref." >&2
+    echo "Check out the branch that runs (or rerun with --force to install it anyway)." >&2
+    exit 1
+  fi
   echo "==> Installing from $CHECKOUT ($(git -C "$CHECKOUT" rev-parse --short HEAD 2>/dev/null || echo 'no git'))"
   install_file "$src_patch" "$PATCH" 644
   install_file "$src_sa" "$BIN/dsh-sa" 755
@@ -59,21 +97,82 @@ if [[ $cmd == sync ]]; then
   exit 0
 fi
 
+# The checkout of dsh-superagent-plus the profile links, if it links one (DSH_SA_PLUS overrides it, "none" turns it off).
+plus_dir() {
+  [[ ${DSH_SA_PLUS:-} == none ]] && return 0
+  if [[ -n ${DSH_SA_PLUS:-} ]]; then echo "$DSH_SA_PLUS"; return 0; fi
+  [[ -f $PROFILE_DIR/package.json ]] || return 0
+  node -e 'const p=require(process.argv[1]); const v=(p.dependencies||{})["dsh-superagent-plus"]||""; if (v.startsWith("link:")) console.log(require("path").resolve(process.argv[2], v.slice(5)))' \
+    "$PROFILE_DIR/package.json" "$PROFILE_DIR" 2>/dev/null || true
+}
+# Whether a ref of the checkout has the plugin hooks dsh-superagent-plus needs.
+ref_has_hooks() { git -C "$CHECKOUT" cat-file -e "$1:src/plugin-api.ts" 2>/dev/null; }
+# What the running plugin reports: full, degraded, off (no plugin routes) or down (no answer).
+plugin_state() {
+  local host body
+  host=$(printf '%s' "$URL" | sed -E 's#^[a-z]+://##; s#/.*$##')
+  body=$(curl -s -m 5 -H "Host: $host" -H 'x-orchestrator-request: 1' "$URL/superagent-plus/api/status" 2>/dev/null) || { echo down; return; }
+  case "$body" in
+    *'"hooks":true'*) echo full ;;
+    *'"hooks":false'*) echo degraded ;;
+    *) echo off ;;
+  esac
+}
+report_plugin() {
+  local plus state
+  plus=$(plus_dir)
+  [[ -n $plus ]] || return 0
+  for _ in 1 2 3 4 5 6 7 8 9 10; do state=$(plugin_state); [[ $state == down ]] || break; sleep 2; done
+  case $state in
+    full) echo "Plugin: dsh-superagent-plus runs with dsh-superagent's plugin hooks" ;;
+    degraded) echo "Plugin: dsh-superagent-plus runs DEGRADED: the running dsh-superagent has no plugin hooks (deploy a branch with src/plugin-api.ts)" ;;
+    off) echo "Plugin: dsh-superagent-plus does not answer at $URL/superagent-plus (disabled on the Plugins page, or failed to load: see the log)" ;;
+    *) echo "Plugin: no answer from $URL" ;;
+  esac
+}
+
+cd "$CHECKOUT"
+if [[ $cmd == start || $cmd == restart || $cmd == check ]]; then
+  if [[ -z $BRANCH ]]; then
+    read -r _ BRANCH < ".artifacts/control/profiles/$PROFILE/running" 2>/dev/null || true
+    [[ -n $BRANCH ]] || BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
+  fi
+fi
+
+if [[ $cmd == check ]]; then
+  plus=$(plus_dir)
+  echo "Branch that start/restart would run: ${BRANCH:-none} ($(git rev-parse --short "refs/heads/$BRANCH" 2>/dev/null || echo '?'))"
+  if [[ -n $BRANCH ]]; then
+    if ref_has_hooks "refs/heads/$BRANCH"; then echo "  it has the plugin hooks"; else echo "  it has NO plugin hooks: dsh-superagent-plus would run degraded"; fi
+  fi
+  if [[ -f lib/plugin-api.js ]]; then echo "Built lib/: has the plugin hooks"; else echo "Built lib/: NO plugin hooks"; fi
+  echo "dsh-superagent-plus checkout: ${plus:-not linked by profile $PROFILE}"
+  report_plugin
+  exit 0
+fi
+
 if [[ ( $cmd == start || $cmd == restart ) && $no_patch == 0 ]]; then
   echo "==> Reapplying DSH patch"
   # Idempotent; exits 1 without writing when an upgrade changed the patched code.
   node "$PATCH" || { echo "Patch failed (DSH upgraded?). Fix the patch or rerun with --no-patch." >&2; exit 1; }
 fi
 
-cd "$CHECKOUT"
-code=0
-launcher="$CHECKOUT/.artifacts/control/switch-build"
 if [[ $cmd == start || $cmd == restart ]]; then
-  if [[ -z $BRANCH ]]; then
-    read -r _ BRANCH < ".artifacts/control/profiles/$PROFILE/running" 2>/dev/null || true
-    [[ -n $BRANCH ]] || BRANCH="$(git symbolic-ref --quiet --short HEAD || true)"
+  plus=$(plus_dir)
+  if [[ -n $plus ]]; then
+    [[ -f $plus/package.json ]] || { echo "The profile links dsh-superagent-plus at $plus, which has no package.json." >&2; exit 1; }
+    echo "==> Building dsh-superagent-plus ($(git -C "$plus" rev-parse --short HEAD 2>/dev/null || echo 'no git'))"
+    (cd "$plus" && pnpm install --frozen-lockfile --silent && pnpm build >/dev/null) \
+      || { echo "Building dsh-superagent-plus in $plus failed; nothing was restarted." >&2; exit 1; }
+    if [[ -n $BRANCH ]] && ! ref_has_hooks "refs/heads/$BRANCH"; then
+      echo "WARNING: $BRANCH has no plugin hooks (src/plugin-api.ts): dsh-superagent-plus will run degraded." >&2
+      echo "         Merge the plugin hooks into $BRANCH, or run another branch: DSH_SA_BRANCH=<branch> dsh-restart" >&2
+    fi
   fi
 fi
+
+code=0
+launcher="$CHECKOUT/.artifacts/control/switch-build"
 if [[ ( $cmd == start || $cmd == restart ) && -n $BRANCH && -x $launcher ]]; then
   echo "==> Building and running the head of $BRANCH ($(git rev-parse --short "refs/heads/$BRANCH" 2>/dev/null || echo '?'))"
   "$launcher" --profile "$PROFILE" "$BRANCH" || code=$?
@@ -103,4 +202,5 @@ case $code in
   3) echo "Status: running, waiting for setup" ;;
   *) echo "Status: exited $code" ;;
 esac
+[[ $code == 1 ]] || report_plugin
 exit $code
