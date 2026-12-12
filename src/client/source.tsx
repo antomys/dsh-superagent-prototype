@@ -2,10 +2,10 @@
 import { useEffect, useState } from 'react'
 import type { FieldSpec } from '../sources/kind.ts'
 import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
-import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
+import { Button, DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { sourceMark } from './marks.ts'
-import { usePanel, usePanelData } from './provider.tsx'
+import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
@@ -92,6 +92,13 @@ function DroppedReplies({ items }: { items: DroppedReply[] }) {
     </div>
   </DisclosureRow>
 }
+/** Polls the Source again now, so a fixed cause (such as a regranted token) clears the error without waiting for the next interval. */
+function RetryPollButton({ id }: { id: string }) {
+  const { t, call, notify } = usePanel()
+  const action = useAction(async () => { await call('POST sources/:id/poll', { id }); notify(t('sourceRetrying')) })
+  return <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={action.busy} title={t('sourceRetryTitle')}
+    onClick={() => { void action.run() }}>{t('sourceRetry')}</Button>
+}
 function SourceRow({ source }: { source: SourceStatusRow }) {
   const { t, navigate } = usePanel()
   const { setup } = usePanelData()
@@ -118,6 +125,7 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
           {t('sourceOpenSettings')}
         </button>
       </p>}
+      {source.enabled && source.pollable && source.state === 'error' && <RetryPollButton id={source.id} />}
       {notes.map(item => <p key={item.name} className={item.state === 'error' ? 'dt-error dt-clamp' : 'dt-hint dt-clamp'}>
         {valueLabel(t, 'health', item.name)}{t('labelSeparator')}<span className={item.code ? undefined : 'dt-mono'}>{healthText(t,
           item)}</span>

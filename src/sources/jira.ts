@@ -366,8 +366,9 @@ export function apply(ctx: Context): void {
     source = sourceContext(ctx.orchestrator, kind)
     const controller = new AbortController()
     const wake = new Wake(), webhook = webhookManager(() => { wake.trigger() })
+    const unpoll = ctx.orchestrator.sources.onPoll(kind.kind, () => { wake.trigger() })
     const running = watch(source, call, controller.signal, wake, webhook)
       .catch((error: unknown) => { source?.report('jira', { state: 'error', detail: String(error) }) })
-    return async () => { controller.abort(); await running; await webhook.close() }
+    return async () => { unpoll(); controller.abort(); await running; await webhook.close() }
   })
 }

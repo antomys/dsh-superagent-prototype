@@ -1,5 +1,5 @@
 /** Registry of installed Source kinds, their configured instances, and the Engine's SourceScope implementation. */
-import type { ChannelRef, OutboundMessage, ScopeResult, SourceScope, Trigger } from '../core/index.ts'
+import { UserError, type ChannelRef, type OutboundMessage, type ScopeResult, type SourceScope, type Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { HealthBoard, type HealthEntry } from '../infra/health.ts'
 import { AdmissionTableSchema, type Settings } from '../policy.ts'
@@ -13,6 +13,7 @@ import type { ChannelLink, ChannelLinks, SourceInstance, SourceKind, TriggerCont
 export class SourceRegistry implements SourceScope {
   private readonly kinds = new Map<string, SourceKind>()
   private readonly health = new Map<string, HealthEntry>()
+  private readonly polls = new Map<string, () => void>()
   constructor(private readonly settings: () => Settings, private readonly board: Pick<HealthBoard, 'claim'> = new HealthBoard(),
     private readonly registered: (kind: SourceKind) => () => void = () => () => {}) {}
 
@@ -41,6 +42,22 @@ export class SourceRegistry implements SourceScope {
     return new Map(names.flatMap(name => { const entry = this.health.get(name); return entry ? [[name, entry] as const] : [] }))
   }
   kind(id: string): SourceKind | undefined { return this.kinds.get(id) }
+  /** Registers how `pollNow` ends the wait of kind `id`'s polling loop; returns a disposer that removes it. */
+  onPoll(id: string, wake: () => void): () => void {
+    this.polls.set(id, wake)
+    return () => { if (this.polls.get(id) === wake) this.polls.delete(id) }
+  }
+  /** Whether Source `id` has a polling loop that `pollNow` can wake. */
+  pollable(id: string): boolean { return this.polls.has(id) }
+  /**
+   * Makes Source `id` poll again now instead of at the end of its interval, so a fixed cause of failure shows at once.
+   * @throws UserError (`noPoll`) when the Source has no polling loop running.
+   */
+  pollNow(id: string): void {
+    const wake = this.polls.get(id)
+    if (!wake) throw new UserError('noPoll')
+    wake()
+  }
   /** Every registered kind's instance ordered by ID, followed by stored instances whose kind is not installed (with their config kept as stored). */
   instances(settings = this.settings()): (SourceInstance & { installed: boolean })[] {
     const installed = [...this.kinds.values()].sort((a, b) => a.kind.localeCompare(b.kind)).map(kind => ({ ...this.resolve(kind, settings.sources[kind.kind]), installed: true }))

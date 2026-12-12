@@ -10,7 +10,7 @@ import { record } from '../kv.ts'
 import { approvalProblems, pollMergeRequests, tracking } from './gitlab-mr.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { Localized, SourceKind } from './kind.ts'
-import { pause } from './poll.ts'
+import { Wake } from './poll.ts'
 
 const POLL_MS = 60_000
 const FAILURES_BEFORE_ERROR = 3
@@ -63,12 +63,14 @@ export function apply(ctx: Context): void {
   ctx.effect(() => {
     const source = sourceContext(ctx.orchestrator, gitlabKind)
     const controller = new AbortController()
-    const running = watch(source, controller.signal).catch((error: unknown) => { source.report('gitlab', { state: 'error', detail: String(error) }) })
-    return async () => { controller.abort(); await running }
+    const wake = new Wake()
+    const unpoll = ctx.orchestrator.sources.onPoll(gitlabKind.kind, () => { wake.trigger() })
+    const running = watch(source, controller.signal, wake).catch((error: unknown) => { source.report('gitlab', { state: 'error', detail: String(error) }) })
+    return async () => { unpoll(); controller.abort(); await running }
   })
 }
 
-async function watch(source: SourceContext, signal: AbortSignal): Promise<void> {
+async function watch(source: SourceContext, signal: AbortSignal, wake = new Wake()): Promise<void> {
   await source.ready
   if (signal.aborted) return
   const gitlab = source.configured() ? source.deployment.gitlab : undefined
@@ -79,7 +81,7 @@ async function watch(source: SourceContext, signal: AbortSignal): Promise<void> 
   while (!signal.aborted) {
     // Paused: nothing is open to track, so wait without calling GitLab until a ticket opens or reopens.
     if (idle >= IDLE_POLLS) {
-      if (!tracking(source)) { await pause(POLL_MS, signal); continue }
+      if (!tracking(source)) { await wake.wait(POLL_MS, signal); continue }
       idle = 0
     }
     const started = new Date(Date.now() - POLL_MS).toISOString()
@@ -99,6 +101,6 @@ async function watch(source: SourceContext, signal: AbortSignal): Promise<void> 
       failures += 1
       if (!signal.aborted && failures >= FAILURES_BEFORE_ERROR) source.report('gitlab', health('error', 'pollFailures', { count: String(failures), error: String(error) }))
     }
-    await pause(POLL_MS, signal)
+    await wake.wait(POLL_MS, signal)
   }
 }

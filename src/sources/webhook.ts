@@ -9,7 +9,8 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { pause } from './poll.ts'
+import { Wake } from './poll.ts'
+export { Wake }
 import { configPath, expandHome, readJson } from '../infra/local-config.ts'
 
 export const WEBHOOK_PATH = '/webhook/jira'
@@ -27,20 +28,6 @@ const WebhookConfigSchema = z.object({
 export type WebhookConfig = z.infer<typeof WebhookConfigSchema>
 export interface WebhookSettings { config: WebhookConfig; secret: string }
 
-/** Wakes a waiting poll loop. A wake that arrives while a poll runs is kept, so the next wait ends at once. */
-export class Wake {
-  private waiting: AbortController | undefined
-  private pending = false
-  /** Ends the current wait, or the next one when none is running. */
-  trigger(): void { if (this.waiting) this.waiting.abort(); else this.pending = true }
-  /** Waits `ms`, until `signal` aborts, or until a `trigger`, which may already have come. */
-  async wait(ms: number, signal: AbortSignal): Promise<void> {
-    const controller = new AbortController()
-    if (this.pending) { this.pending = false; controller.abort() }
-    this.waiting = controller
-    try { await pause(ms, AbortSignal.any([signal, controller.signal])) } finally { this.waiting = undefined }
-  }
-}
 
 const digest = (value: string): Buffer => createHash('sha256').update(value).digest()
 /** Whether `given` is the secret, in constant time. */

@@ -166,6 +166,9 @@ const TEXT = {
   'sourceState.warning': ['待处理', 'Pending'],
   'sourceState.error': ['出错', 'Failing'],
   sourceOpenSettings: ['去设置', 'Open settings'],
+  sourceRetry: ['立即重试', 'Retry now'],
+  sourceRetryTitle: ['现在就轮询一次这个来源，不等下一个间隔', 'Poll this Source now instead of waiting for the next interval'],
+  sourceRetrying: ['正在重试轮询', 'Polling again'],
   'sourceState.setup': ['等待部署检查', 'Waiting for the deployment check'],
   setupFixLink: ['去修正', 'Fix it'],
   'openSettingsOf.deployment': ['去部署页修改', 'Change it on Deployment'],
@@ -724,6 +727,7 @@ const TEXT = {
   'userError.promptPartEmpty': ['「{part}」段落不能为空；要沿用内置文本，请恢复此段默认内容。', USER_ERRORS.promptPartEmpty[1]],
   'userError.sourceNotInstalled': ['{source} 来源的插件没有安装。', USER_ERRORS.sourceNotInstalled[1]],
   'userError.noLabels': ['这个来源没有可以刷新的名称。', USER_ERRORS.noLabels[1]],
+  'userError.noPoll': ['这个来源没有在轮询，没有可以重试的内容。', USER_ERRORS.noPoll[1]],
   'userError.nothingToSync': ['{source} 来源上的策略没有指定从哪里同步，或者这个来源已关闭或在等待部署检查。', USER_ERRORS.nothingToSync[1]],
   // Setup problems and health codes; English reuses the host's own text read by the log and main Session
   'setup.repositoryUnset': ['GitHub 来源没有设置监听的仓库。', SETUP_PROBLEMS.repositoryUnset[1]],
