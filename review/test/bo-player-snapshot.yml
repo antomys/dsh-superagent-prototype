@@ -1,0 +1,298 @@
+- main [ref=f2e25]:
+  - generic [ref=f2e775]:
+    - button [ref=f2e776] [cursor=pointer]
+    - generic [ref=f2e780]:
+      - generic [ref=f2e781]:
+        - generic [ref=f2e782]: Flow
+        - generic [ref=f2e783]: Test
+        - generic [ref=f2e785]: Neutral
+        - button "sbg2da559f4a4d4a4b3" [ref=f2e787] [cursor=pointer]
+      - generic [ref=f2e791]:
+        - generic [ref=f2e792]: 0 EUR
+        - button [ref=f2e793] [cursor=pointer]
+    - generic [ref=f2e796]:
+      - link "GR8 TECH BO" [ref=f2e797] [cursor=pointer]:
+        - /url: https://pmi.backoffice.gr8.tech/operations/players-list-mfe/players/sbg2da559f4a4d4a4b3/brands/SBG2/info
+      - button "UNMASK DATA" [ref=f2e801] [cursor=pointer]
+  - generic [ref=f2e805]:
+    - tablist "player tabs" [ref=f2e810]:
+      - tab "player info" [selected] [ref=f2e811] [cursor=pointer]
+      - tab "audit log" [ref=f2e812] [cursor=pointer]
+      - tab "wallet history" [ref=f2e813] [cursor=pointer]
+      - tab "trx history" [ref=f2e814] [cursor=pointer]
+      - tab "sport bet history" [ref=f2e815] [cursor=pointer]
+      - tab "casino bet history" [ref=f2e816] [cursor=pointer]
+      - tab "sport limits" [ref=f2e817] [cursor=pointer]
+      - tab "responsible gaming" [ref=f2e818] [cursor=pointer]
+    - tabpanel "player info" [ref=f2e820]:
+      - generic [ref=f2e822]:
+        - generic [ref=f2e823]:
+          - generic [ref=f2e824]:
+            - paragraph [ref=f2e828]: Personal Data
+            - generic [ref=f2e829]:
+              - button [ref=f2e830] [cursor=pointer]
+              - button "Unmask data" [ref=f2e833] [cursor=pointer]
+          - separator [ref=f2e836]
+          - list [ref=f2e838]:
+            - listitem [ref=f2e839]:
+              - generic [ref=f2e840]:
+                - generic [ref=f2e841]: Last name
+                - generic [ref=f2e842]: "***"
+            - listitem [ref=f2e843]:
+              - generic [ref=f2e844]:
+                - generic [ref=f2e845]: First name
+                - generic [ref=f2e846]: Flow
+            - listitem [ref=f2e847]:
+              - generic [ref=f2e848]: Middle name
+            - listitem [ref=f2e851]:
+              - generic [ref=f2e852]:
+                - generic [ref=f2e853]: Nickname
+                - generic [ref=f2e854]: ft17869510
+            - listitem [ref=f2e855]:
+              - generic [ref=f2e856]: Date of birth
+            - listitem [ref=f2e859]:
+              - generic [ref=f2e860]: Address
+            - listitem [ref=f2e863]:
+              - generic [ref=f2e864]:
+                - generic [ref=f2e865]: Country
+                - generic [ref=f2e866]: DEU
+            - listitem [ref=f2e867]:
+              - generic [ref=f2e868]: City
+            - listitem [ref=f2e871]:
+              - generic [ref=f2e872]: Nationality
+            - listitem [ref=f2e875]:
+              - generic [ref=f2e876]: Occupation
+            - listitem [ref=f2e879]:
+              - generic [ref=f2e880]: Tax number
+            - listitem [ref=f2e883]:
+              - generic [ref=f2e884]: Apartment
+            - listitem [ref=f2e887]:
+              - generic [ref=f2e888]: Building
+            - listitem [ref=f2e891]:
+              - generic [ref=f2e892]: Province
+            - listitem [ref=f2e895]:
+              - generic [ref=f2e896]: District
+            - listitem [ref=f2e899]:
+              - generic [ref=f2e900]: Department
+            - listitem [ref=f2e903]:
+              - generic [ref=f2e904]: Street
+            - listitem [ref=f2e907]:
+              - generic [ref=f2e908]: Sub street
+            - listitem [ref=f2e911]:
+              - generic [ref=f2e912]: Post code
+        - generic [ref=f2e915]:
+          - paragraph [ref=f2e920]: Player account
+          - separator [ref=f2e921]
+          - generic [ref=f2e922]:
+            - list [ref=f2e923]:
+              - listitem [ref=f2e924]:
+                - generic [ref=f2e925]: Account type
+                - generic [ref=f2e929] [cursor=pointer]:
+                  - switch "Test" [ref=f2e932]
+                  - generic [ref=f2e935]: Test
+              - listitem [ref=f2e936]:
+                - generic [ref=f2e937]: Verification status
+                - generic [ref=f2e942] [cursor=pointer]:
+                  - switch "Not verified" [ref=f2e945]
+                  - generic [ref=f2e948]: Not verified
+            - listitem [ref=f2e949]:
+              - link "Open RAF account" [ref=f2e952] [cursor=pointer]:
+                - /url: https://pmi.backoffice.gr8.tech/raf-monitor-mfe/risk-profile/SBG2/sbg2da559f4a4d4a4b3/general
+        - generic [ref=f2e957]:
+          - generic [ref=f2e958]:
+            - paragraph [ref=f2e962]: Notes
+            - button "+ add note" [ref=f2e964] [cursor=pointer]
+          - separator [ref=f2e965]
+          - generic [ref=f2e966]:
+            - tablist "Player notes" [ref=f2e970]:
+              - tab "General" [selected] [ref=f2e971] [cursor=pointer]
+              - tab "Payments" [ref=f2e973] [cursor=pointer]
+              - tab "Risks" [ref=f2e975] [cursor=pointer]
+              - tab "VIP" [ref=f2e977] [cursor=pointer]
+            - tabpanel "General" [ref=f2e980]:
+              - paragraph [ref=f2e981]: No general notes yet.
+        - generic [ref=f2e982]:
+          - paragraph [ref=f2e987]: Restriction Settings
+          - separator [ref=f2e988]
+          - generic [ref=f2e990]:
+            - list [ref=f2e991]:
+              - listitem [ref=f2e992]:
+                - generic [ref=f2e993]: Access to withdrawals
+              - listitem [ref=f2e999]:
+                - generic [ref=f2e1000]: Phone is not confirmed or email is not confirmed
+              - listitem [ref=f2e1006]:
+                - generic [ref=f2e1007]: Profile is not completed
+              - listitem [ref=f2e1013]:
+                - generic [ref=f2e1014]: Missed brand currency
+            - list [ref=f2e1020]:
+              - listitem [ref=f2e1021]:
+                - generic [ref=f2e1022]: Access to deposits
+              - listitem [ref=f2e1028]:
+                - generic [ref=f2e1029]: Missed brand currency
+        - generic [ref=f2e1035]:
+          - generic [ref=f2e1036]:
+            - paragraph [ref=f2e1040]: Authorization
+            - generic [ref=f2e1041]:
+              - button [ref=f2e1042] [cursor=pointer]
+              - button "Unmask data" [ref=f2e1045] [cursor=pointer]
+          - separator [ref=f2e1048]
+          - generic [ref=f2e1049]:
+            - list [ref=f2e1050]:
+              - listitem [ref=f2e1051]:
+                - generic [ref=f2e1052]: +***178***
+                - generic [ref=f2e1056] [cursor=pointer]:
+                  - switch "Not verified" [ref=f2e1059]
+                  - generic [ref=f2e1062]: Not verified
+              - listitem [ref=f2e1063]:
+                - generic [ref=f2e1065]:
+                  - paragraph [ref=f2e1066]: f***@****
+                  - button "Send email confirmation" [ref=f2e1067] [cursor=pointer]
+                - generic [ref=f2e1070] [cursor=pointer]:
+                  - switch "Not verified" [ref=f2e1073]
+                  - generic [ref=f2e1076]: Not verified
+            - list [ref=f2e1077]:
+              - listitem [ref=f2e1078]:
+                - paragraph [ref=f2e1081]: Reset password
+                - button "Email player" [ref=f2e1084] [cursor=pointer]
+            - list [ref=f2e1085]:
+              - listitem [ref=f2e1086]:
+                - paragraph [ref=f2e1089]: Temporary password
+                - button "Generate" [ref=f2e1092] [cursor=pointer]
+            - listitem [ref=f2e1093]:
+              - button "View changes history" [ref=f2e1097] [cursor=pointer]
+        - generic [ref=f2e1099]:
+          - paragraph [ref=f2e1104]: Registration Data
+          - separator [ref=f2e1105]
+          - list [ref=f2e1107]:
+            - listitem [ref=f2e1108]:
+              - generic [ref=f2e1109]:
+                - generic [ref=f2e1110]: IP-address
+                - generic [ref=f2e1111]: 162.158.95.72
+            - listitem [ref=f2e1112]:
+              - generic [ref=f2e1113]:
+                - generic [ref=f2e1114]: Country
+                - generic [ref=f2e1115]: DE
+            - listitem [ref=f2e1116]:
+              - generic [ref=f2e1117]: Channel
+            - listitem [ref=f2e1120]:
+              - generic [ref=f2e1121]:
+                - generic [ref=f2e1122]: Currency
+                - generic [ref=f2e1123]: EUR
+            - listitem [ref=f2e1124]:
+              - generic [ref=f2e1125]:
+                - generic [ref=f2e1126]: Date
+                - generic [ref=f2e1127]: 12/9/2026, 7:11 AM
+            - listitem [ref=f2e1128]:
+              - generic [ref=f2e1129]:
+                - generic [ref=f2e1130]: Type
+                - generic [ref=f2e1131]: PhoneAndEmail
+            - listitem [ref=f2e1132]:
+              - generic [ref=f2e1133]: Bonus
+            - listitem [ref=f2e1136]:
+              - generic [ref=f2e1137]:
+                - generic [ref=f2e1138]: Brand
+                - generic [ref=f2e1139]: SBG2
+        - generic [ref=f2e1140]:
+          - generic [ref=f2e1141]:
+            - paragraph [ref=f2e1145]: Financial accounts
+            - generic [ref=f2e1147]:
+              - combobox [ref=f2e1148] [cursor=pointer]: EUR
+              - textbox [aria-hidden]: EUR
+          - separator [ref=f2e1149]
+          - list [ref=f2e1151]:
+            - listitem [ref=f2e1152]:
+              - generic [ref=f2e1153]:
+                - generic [ref=f2e1154]: Mainbalance
+                - generic [ref=f2e1155]: "0"
+            - listitem [ref=f2e1156]:
+              - generic [ref=f2e1157]:
+                - generic [ref=f2e1158]: Cash Deposit Payments Platform
+                - generic [ref=f2e1159]: "0"
+            - listitem [ref=f2e1160]:
+              - generic [ref=f2e1161]:
+                - generic [ref=f2e1162]: Cash Withdrawal Payments Platform
+                - generic [ref=f2e1163]: "0"
+            - listitem [ref=f2e1164]:
+              - generic [ref=f2e1165]:
+                - generic [ref=f2e1166]: Pending Payments Platform
+                - generic [ref=f2e1167]: "0"
+            - listitem [ref=f2e1168]:
+              - generic [ref=f2e1169]:
+                - generic [ref=f2e1170]: Pending Sport
+                - generic [ref=f2e1171]: "0"
+            - listitem [ref=f2e1172]:
+              - generic [ref=f2e1173]:
+                - generic [ref=f2e1174]: Pending Casino
+                - generic [ref=f2e1175]: "0"
+        - generic [ref=f2e1176]:
+          - paragraph [ref=f2e1181]: Notification Settings
+          - separator [ref=f2e1182]
+          - generic:
+            - list
+        - generic [ref=f2e1183]:
+          - paragraph [ref=f2e1188]: Prohibited Activity
+          - separator [ref=f2e1189]
+          - list [ref=f2e1191]:
+            - listitem [ref=f2e1192]:
+              - generic [ref=f2e1193]: Login
+              - switch [ref=f2e1199] [cursor=pointer]
+            - listitem [ref=f2e1202]:
+              - generic [ref=f2e1203]: Withdrawal
+              - switch [ref=f2e1209] [cursor=pointer]
+            - listitem [ref=f2e1212]:
+              - generic [ref=f2e1213]: Deposit
+              - switch [ref=f2e1219] [cursor=pointer]
+            - listitem [ref=f2e1222]:
+              - generic [ref=f2e1223]: Autopayments
+              - switch [ref=f2e1229] [cursor=pointer]
+            - listitem [ref=f2e1232]:
+              - generic [ref=f2e1233]: Bets
+              - switch [ref=f2e1239] [cursor=pointer]
+            - listitem [ref=f2e1242]:
+              - generic [ref=f2e1243]: All casino
+              - switch [ref=f2e1249] [cursor=pointer]
+            - list [ref=f2e1252]:
+              - listitem [ref=f2e1253]:
+                - generic [ref=f2e1254]: Virtual sports
+                - switch [ref=f2e1260] [cursor=pointer]
+              - listitem [ref=f2e1263]:
+                - generic [ref=f2e1264]: Instant games
+                - switch [ref=f2e1270] [cursor=pointer]
+              - listitem [ref=f2e1273]:
+                - generic [ref=f2e1274]: TV games
+                - switch [ref=f2e1280] [cursor=pointer]
+              - listitem [ref=f2e1283]:
+                - generic [ref=f2e1284]: Live Casino
+                - switch [ref=f2e1290] [cursor=pointer]
+              - listitem [ref=f2e1293]:
+                - generic [ref=f2e1294]: Slots
+                - switch [ref=f2e1300] [cursor=pointer]
+              - listitem [ref=f2e1303]:
+                - generic [ref=f2e1304]: Bingo
+                - switch [ref=f2e1310] [cursor=pointer]
+        - generic [ref=f2e1313]:
+          - generic [ref=f2e1314]:
+            - paragraph [ref=f2e1318]: Secret question
+            - generic [ref=f2e1319]:
+              - button [ref=f2e1320] [cursor=pointer]
+              - button "Unmask data" [ref=f2e1323] [cursor=pointer]
+          - separator [ref=f2e1326]
+          - list [ref=f2e1328]:
+            - listitem [ref=f2e1329]:
+              - generic [ref=f2e1330]: Question
+            - listitem [ref=f2e1333]:
+              - generic [ref=f2e1334]: Answer
+        - generic [ref=f2e1337]:
+          - paragraph [ref=f2e1342]: Preferences
+          - separator [ref=f2e1343]
+          - list [ref=f2e1345]:
+            - listitem [ref=f2e1346]:
+              - generic [ref=f2e1347]: Country
+            - listitem [ref=f2e1350]:
+              - generic [ref=f2e1351]:
+                - generic [ref=f2e1352]: Currency
+                - generic [ref=f2e1353]: EUR
+            - listitem [ref=f2e1354]:
+              - generic [ref=f2e1355]:
+                - generic [ref=f2e1356]: Language
+                - generic [ref=f2e1357]: en-DE
