@@ -165,6 +165,30 @@ describe('GitLab merge request tracking', () => {
     await checkMergeRequests(h.ctx, gitlab, undefined, Date.now() + HEALTH_EVERY_MS)
     expect(tracking(h.ctx)).toBe(false)
   })
+  it('tracks a merge request another account opened once an open ticket follows it: its notes, its problems and its merge', async () => {
+    const thread = 'gitlab:dev/example-service!9'
+    const h = fake([ticket('t2', 'review-x', { follows: [{ thread, own: true }] })])
+    h.subscribe(thread, 't2')
+    const assigned = (state: string, extra: Record<string, unknown> = {}) => mr(9, 'feature/other', state, { author: { username: 'alex' }, updated_at: later(0), ...extra })
+    // The agent's own list does not show it; it is read by its iid.
+    h.set([], { 9: [{ id: 'd1', notes: [note(1, 'alex', later(-1000))] }] })
+    h.detail(9, assigned('opened', { has_conflicts: true, target_branch: 'main' }))
+    expect(await pollProject(h.ctx, gitlab, 'dev/example-service', past)).toBe(1)
+    expect(h.reads).toContain('projects/dev%2Fexample-service/merge_requests/9')
+    expect(await checkMergeRequests(h.ctx, gitlab, undefined, Date.now())).toBe(1)
+    expect(h.received.at(-1)!.text).toContain('conflicts with main')
+    h.detail(9, assigned('merged', { merged_at: later(0), updated_at: later(1000) }))
+    await pollProject(h.ctx, gitlab, 'dev/example-service', past)
+    expect(h.closed).toEqual(['dev/example-service!9 merged'])
+    // One not updated since the last poll passes nothing, and one the ticket no longer follows is not read.
+    h.reads.length = 0
+    await pollProject(h.ctx, gitlab, 'dev/example-service', later(5000))
+    expect(h.received).toHaveLength(2)
+    h.state.clear(); (h.ctx.tickets.open()[0]!).follows = [{ thread, own: true, closed: { at: past, outcome: 'merged' } }]
+    h.reads.length = 0
+    await pollProject(h.ctx, gitlab, 'dev/example-service', past)
+    expect(h.reads.filter(path => path.endsWith('merge_requests/9'))).toEqual([])
+  })
   it('matches a branch by its last segment, with or without an issue key, and prefers an open ticket', () => {
     const named = (name: string) => ({ execution: { name } }) as never
     expect(ticketBranch(named('fix-bug'), 'feat/fix-bug')).toBe(true)
