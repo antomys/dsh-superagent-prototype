@@ -251,6 +251,18 @@ export class Settings {
     }
   }
   /**
+   * Makes a Source poll at once, so a person need not wait out the interval after fixing what made it fail.
+   * @throws UserError (`noRetry`) when the Source is unknown, off, or has no retry.
+   */
+  retrySource(id: string): { retried: true } {
+    const { sources } = this.host
+    const instance = sources.instance(id)
+    const kind = instance && sources.kind(instance.kind)
+    if (!instance || !kind?.retry || !instance.enabled) throw new UserError('noRetry')
+    kind.retry()
+    return { retried: true }
+  }
+  /**
    * Rereads a Source's display names (such as Feishu chat names) immediately.
    * @returns Sorted display names (`{ added }`) that were not present in the stored label map before this read.
    * @throws UserError (`noLabels`) when the Source has no label refresh; rethrows a failed read, keeping the stored list.

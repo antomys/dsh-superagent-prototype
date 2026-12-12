@@ -2,10 +2,10 @@
 import { useEffect, useState } from 'react'
 import type { FieldSpec } from '../sources/kind.ts'
 import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
-import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
+import { Button, DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { sourceMark } from './marks.ts'
-import { usePanel, usePanelData } from './provider.tsx'
+import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { ConfigHistory, Fields, SourceField, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { actorName, healthText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
@@ -92,11 +92,13 @@ function DroppedReplies({ items }: { items: DroppedReply[] }) {
     </div>
   </DisclosureRow>
 }
-function SourceRow({ source }: { source: SourceStatusRow }) {
-  const { t, navigate } = usePanel()
+function SourceRow({ source, reload }: { source: SourceStatusRow; reload: () => Promise<unknown> }) {
+  const { t, call, navigate, notify } = usePanel()
   const { setup } = usePanelData()
   const [filteredOpen, setFilteredOpen] = useState(false)
   const { problem, dropped } = source
+  const retry = useAction(async () => { await call('POST sources/:id/retry', { id: source.id }); notify(t('sourceRetrying', { name: localized(t, source.title) })) },
+    { reload })
   const { dot, label: state } = sourceMark(t, source.state)
   const { received, filtered, lastAt } = source.stats
   // Omit healthy parts and suppress per-part notes when a setup problem already explains why the Source is stopped.
@@ -122,6 +124,10 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
         {valueLabel(t, 'health', item.name)}{t('labelSeparator')}<span className={item.code ? undefined : 'dt-mono'}>{healthText(t,
           item)}</span>
       </p>)}
+      {source.retryable && source.enabled && !problem && !setup?.problem && source.state === 'error' && <div className="dt-row-buttons">
+        <Button variant="outline" size="sm" icon={<Icon name="refresh" size={14} />} disabled={retry.busy}
+          onClick={() => { void retry.run() }}>{t('sourceRetry')}</Button>
+      </div>}
       {source.filtered.length > 0 && <DisclosureRow icon={<Icon name="filter" />} title={t('sourceFilteredTitle')} open={filteredOpen}
         onToggle={() => setFilteredOpen(!filteredOpen)}>
         <div className="dt-disclosure-body">
@@ -141,7 +147,7 @@ function SourceRow({ source }: { source: SourceStatusRow }) {
 export function SourceStatus() {
   const { t, call, navigate } = usePanel()
   const { setup } = usePanelData()
-  const { data, error } = usePoll(() => call('GET sources'), [])
+  const { data, error, reload } = usePoll(() => call('GET sources'), [])
   // Global deployment setup problems halt all Sources and show at the top; Source-specific setup problems show on that Source's row.
   const elsewhere = setup?.problem?.place === 'deployment' ? setup.problem : undefined
   return <div className="dt-form">
@@ -151,6 +157,6 @@ export function SourceStatus() {
         onClick={() => navigate(setupPage(elsewhere.place))}>{t('setupFixLink')}</button>
     </p>}
     <LoadState error={error} loading={!data} />
-    {data && <ul className="dt-list">{data.map(source => <SourceRow key={source.id} source={source} />)}</ul>}
+    {data && <ul className="dt-list">{data.map(source => <SourceRow key={source.id} source={source} reload={reload} />)}</ul>}
   </div>
 }
