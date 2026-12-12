@@ -20,7 +20,7 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { DshExecutor, sourceTrigger, ticketOfSession, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -40,26 +40,30 @@ import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { OperatorQuestions } from './questions.ts'
 import { feishuSettings } from '../sources/feishu.ts'
-import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
+import { health, type Health, type SourceContext } from '../sources/host.ts'
+import type { OrchestratorPluginHost } from '../plugin-api.ts'
+import { PluginHooks } from './hooks.ts'
 import { Sessions } from './sessions.ts'
+import { resolveRoleModel } from './role-models.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
+import type { Tool } from './tools/tool.ts'
 
-// Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
+// Plugins interact with dsh-superagent exclusively through the `orchestrator` service, typed by src/plugin-api.ts.
 const now = (): string => new Date().toISOString()
 
 /** How often the main Session's question card is brought in step with the workers' open questions. */
 const QUESTION_SYNC_MS = 3000
 /**
  * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
- * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
+ * Exposes the `orchestrator` service (`OrchestratorPluginHost`: the Source host, plugin hooks and Engine commands) on the Cordis
+ * context for plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
  * Locks the state directory before opening SQLite so concurrent processes cannot corrupt or double-migrate state.
  */
-export class Runtime extends Service implements SourceHost {
+export class Runtime extends Service implements OrchestratorPluginHost {
   readonly store: Store
   readonly setup: Setup
   readonly prompts: Prompts
@@ -74,6 +78,8 @@ export class Runtime extends Service implements SourceHost {
   readonly engine: Engine
   readonly passes: Passes
   readonly ready: Promise<void>
+  /** The extension hooks plugins register (see src/plugin-api.ts). */
+  readonly hooks: PluginHooks
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -98,6 +104,7 @@ export class Runtime extends Service implements SourceHost {
     let opened: Store | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
+      const hooks = this.hooks = new PluginHooks((message, error) => { ctx.logger.warn(message, String(error)) })
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -124,13 +131,14 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
-        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
+        tools: (agent, ticket) => [...ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
+          ...hooks.toolsFor({ role: ticket ? 'worker' : 'orchestrator', agent, ...ticket ? { ticket } : {} }) as Tool[]] })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+        repliedTo: trigger => repliedTo({ store, sources }, trigger), hooks })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
@@ -139,6 +147,12 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
+          // Plugins hear of committed changes only; a worker Session switches to a model set without a new Assignment.
+          store.afterCommit(() => { hooks.emit(event) })
+          if (event.type === 'ticket.model') {
+            const { ticketId, model } = event.data
+            store.afterCommit(() => { sessions.switchModel(workerSessionId(ticketId), model).catch(report) })
+          }
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -157,11 +171,13 @@ export class Runtime extends Service implements SourceHost {
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
-      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
+      const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger),
+        decide: (triggerId, outcome) => engine.decide(triggerId, outcome), evaluateDue }, effects, warn: report,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
-        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
+        get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
+        receive: (trigger, accept) => passes.receive(trigger, accept) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
@@ -195,6 +211,10 @@ export class Runtime extends Service implements SourceHost {
   }
   checkSetup(): void { this.setup.check() }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
+  /** Steers a message (JSON text) into the main Session's turn, once per id. */
+  relay(id: string, text: string): void { this.sessions.relay(id, text) }
+  workerSessionId(ticketId: string): string { return workerSessionId(ticketId) }
+  ticketOfSession(sessionId: string): string | undefined { return ticketOfSession(sessionId) }
   idle(): Promise<void> { return this.passes.idle() }
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
@@ -217,8 +237,10 @@ export class Runtime extends Service implements SourceHost {
     this.executor.resume()
     this.passes.start()
     this.effects.start()
-    // Workers' questions for a person wait as one card in the main Session's chat until answered (see OperatorQuestions).
-    const questions = new OperatorQuestions({ context: this.ctx, store: this.store, engine: this.engine, masterId: this.masterId })
+    // Workers' questions for a person wait as cards in the main Session's chat until answered (see OperatorQuestions).
+    const links = this.links()
+    const questions = new OperatorQuestions({ context: this.ctx, store: this.store, engine: this.engine, masterId: this.masterId,
+      threads: this.store.threads, link: channel => links(channel).url || undefined, decorate: (ticket, item) => this.hooks.question(ticket, item) })
     const asking = setInterval(() => { try { questions.sync() } catch { /* The next tick tries again. */ } }, QUESTION_SYNC_MS)
     asking.unref?.()
     this.disposers.push(() => { clearInterval(asking); questions.dispose() })
@@ -231,7 +253,8 @@ export class Runtime extends Service implements SourceHost {
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
-      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog() }
+      checkSetup: () => { setup.check() }, requestPass: () => { passes.request() }, models: () => this.ctx.sessionController.modelCatalog(),
+      resolveModel: model => resolveRoleModel(this.ctx, model) }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }

@@ -294,7 +294,15 @@ export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'sto
  * A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to, and `options`
  * the discrete answers its worker offers, besides a free-text one.
  */
-export interface Attention { id: string; question: string; triggerId?: string; options?: string[] }
+export interface Attention {
+  id: string; question: string; triggerId?: string; options?: (string | AttentionOption)[]
+  /** Markdown the worker gave with the question, such as what it found and the links that matter. */
+  context?: string
+}
+/** One discrete answer a worker offers, with what choosing it means. Older records hold bare labels. */
+export interface AttentionOption { label: string; description?: string }
+/** The label of an offered answer. */
+export const optionLabel = (option: string | AttentionOption): string => typeof option === 'string' ? option : option.label
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 /** A worker model chosen for one ticket: a provider, its model and an optional reasoning effort. */
 export interface WorkerModel { provider: string; model: string; reasoningEffort?: string }
@@ -339,7 +347,8 @@ export interface Ticket {
  * Thread closed; the ticket then ends unless its work has not finished (see `Tickets.unfinished`).
  */
 export interface Follow { thread: string; own: boolean; closed?: { at: string; outcome: 'merged' | 'closed' } }
-export interface Execution { name: string; directory: string; assignment: string }
+/** `sessionTitle`, when a plugin chose one, names the worker Session in place of the ticket's title. */
+export interface Execution { name: string; directory: string; assignment: string; sessionTitle?: string }
 
 /** Whether a ticket is open: it has not ended. */
 export const liveTicket = (ticket: Pick<Ticket, 'ended'>): boolean => !ticket.ended

@@ -5,7 +5,9 @@ import type { Commands } from '../infra/commands.ts'
 import type { SetupProblem } from '../setup.ts'
 import type { SourceContext } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
+import type { Family, Key } from '../kv.ts'
 import type { Outbox } from './outbox.ts'
+import type { AcceptPlan } from './passes.ts'
 import type { Store } from './store.ts'
 
 export interface SourceContextDeps {
@@ -22,8 +24,8 @@ export interface SourceContextDeps {
   readonly setupProblem?: SetupProblem | undefined
   /** Why setup found no Feishu bot even though the Feishu Source names a CLI. */
   readonly feishuProblem?: SetupProblem | undefined
-  /** Hands a Trigger to the Engine and schedules the pass that assesses it. */
-  receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  /** Hands a Trigger to the Engine and schedules the pass that assesses it, or accepts it at once (see `Passes.receive`). */
+  receive(trigger: Trigger, accept?: AcceptPlan): ReceiveResult | Promise<ReceiveResult>
 }
 
 /**
@@ -43,12 +45,16 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       const instance = deps.sources.instance<C>(id)
       return instance?.enabled ? instance.config : undefined
     },
-    receive: trigger => deps.receive(trigger),
+    receive: (trigger, accept) => {
+      // A Source accepts only its own Triggers.
+      if (accept && trigger.source !== kind.kind) throw new Error(`The ${kind.kind} Source cannot accept a ${trigger.source} Trigger`)
+      return accept ? deps.receive(trigger, accept) : deps.receive(trigger)
+    },
     atomic: work => store.atomic(work),
     state: {
       get: name => store.get(name),
       set: (name, value) => { if (value === undefined) store.delete(name); else store.set(name, value) },
-      keys: prefix => store.keys(prefix),
+      keys: <V>(prefix: Family<V, never> | Key<V>) => store.keys(typeof prefix === 'string' ? prefix : prefix.prefix) as Key<V>[],
     },
     threads: {
       get: key => store.threads.get(key),

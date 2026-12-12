@@ -6,10 +6,11 @@ import { HealthBoard } from '../src/infra/health.ts'
 
 function passes(closing = () => false) {
   const health = new HealthBoard().claim('runtime', { state: 'starting', detail: '' })
-  const engine = { receive: vi.fn(() => 'stored' as const), evaluateDue: vi.fn() }
+  const engine = { receive: vi.fn<() => 'stored' | 'duplicate'>(() => 'stored'), decide: vi.fn(), evaluateDue: vi.fn() }
   const effects = { kick: vi.fn(), idle: vi.fn(async () => {}) }
-  const value = new Passes({ engine, effects, health, lifetime: new AbortController().signal, configured: () => true, closing })
-  return { passes: value, engine, effects, health }
+  const warn = vi.fn()
+  const value = new Passes({ engine: engine as never, effects, health, lifetime: new AbortController().signal, configured: () => true, closing, warn })
+  return { passes: value, engine, effects, health, warn }
 }
 const trigger = { id: 't1', source: 'feishu', threads: [{ source: 'feishu', id: 'oc_1:om_1' }], actor: { source: 'feishu', id: 'ou_a' }, human: true,
   at: '2026-10-01T00:00:00.000Z', text: 'hi', meta: {} } as Trigger
@@ -53,4 +54,20 @@ it('starts no timer once stopped, as a start-up that ends after a stop asks', as
     await vi.advanceTimersByTimeAsync(10_000)
     expect(h.engine.evaluateDue).not.toHaveBeenCalled()
   } finally { vi.useRealTimers() }
+})
+it('accepts a Source\'s Trigger with a direct decision before any pass, only when it is new, and leaves a refused one to Eval', async () => {
+  const h = passes()
+  const order: string[] = []
+  h.engine.decide.mockImplementation(() => { order.push('decide') })
+  h.engine.evaluateDue.mockImplementation(() => { order.push('evaluate') })
+  h.passes.receive(trigger, { title: 'RND-1 Fix', scope: 'Fix it', name: 'RND-1-Fix' })
+  await h.passes.idle()
+  expect(h.engine.decide).toHaveBeenCalledWith('t1', { kind: 'accept', reason: 'Accepted by its feishu Source', title: 'RND-1 Fix', scope: 'Fix it', name: 'RND-1-Fix' })
+  expect(order).toEqual(['decide', 'evaluate'])
+  h.engine.receive.mockReturnValueOnce('duplicate')
+  h.passes.receive(trigger, { title: 'Again', scope: 'Again' })
+  expect(h.engine.decide).toHaveBeenCalledOnce()
+  h.engine.decide.mockImplementationOnce(() => { throw new Error('notAdmissible') })
+  expect(h.passes.receive(trigger, { title: 'Refused', scope: 'x' })).toBe('stored')
+  expect(h.warn).toHaveBeenCalledWith(new Error('notAdmissible'))
 })

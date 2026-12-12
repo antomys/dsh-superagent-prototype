@@ -180,6 +180,7 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
+    const changed = !!model && JSON.stringify(model) !== JSON.stringify(ticket.model)
     if (model) ticket.model = model
     this.endAssignment(ticket, latest, 'retried')
     this.requeueUntaken(ticket, latest)
@@ -188,6 +189,22 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.options.executor.stop(ticket, latest, 'retried')
     this.options.executor.start(ticket, assignment)
+    if (changed) this.emit('ticket.model', { ticketId, model: model!, reason: 'retried' })
+    this.emit('ticket.retried', { ticketId, assignmentId: assignment.id, ...model ? { model } : {} })
+    return ticket
+  }
+  /**
+   * Set an open ticket's worker model without ending its Assignment: the running worker switches at its next step, and any
+   * later Session start uses it (see `Sessions.ensure`). The same model again changes nothing.
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  setModel(ticketId: string, model: WorkerModel, reason: string): Ticket {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (JSON.stringify(ticket.model) === JSON.stringify(model)) return ticket
+    ticket.model = model; ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+    this.emit('ticket.model', { ticketId, model, reason })
     return ticket
   }
   /**

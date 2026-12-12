@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { existsSync } from 'node:fs'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { busySinceReport, isMergeInput, isOperatorInput, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, tracksInputRead, waitsForPerson } from '../core/index.ts'
@@ -14,9 +15,10 @@ import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
-import { WorktreeNameSchema } from '../app/assessment.ts'
+import { PlannedNameSchema, WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
+import type { PluginHooks } from '../app/hooks.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
 const now = (): string => new Date().toISOString()
@@ -61,7 +63,7 @@ export interface ExecutorHost {
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted'>
+    | 'assignmentInterrupted' | 'setWorkerModel'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
@@ -79,7 +81,11 @@ export interface ExecutorHost {
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
+  /** Plugin hooks: a plan for a new ticket (H2) and a verdict on a failed worker turn or launch (H3). */
+  readonly hooks?: Pick<PluginHooks, 'plan' | 'failure'>
 }
+/** The title of a ticket's worker Session: the one a plugin planned, else the ticket's. */
+export const sessionTitle = (ticket: Ticket): string => ticket.execution?.sessionTitle ?? ticket.title
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
   host.store.triggers.get(ticket.origin.triggerId)
@@ -93,10 +99,20 @@ export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string 
     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
     + 'decisions or clarification, stop and report dropped; do not expand scope.' : ''
 }
-/** Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. */
+/**
+ * Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. A name a
+ * plugin planned (see `PlannedNameSchema`) is used as it is, with the ticket's id suffix only when `taken` says another
+ * ticket or directory has it; an invalid one falls back to the accept's name. A planned `sessionTitle` names the worker Session.
+ */
 export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
-  stateDir: string): Execution {
-  const name = ticketWorktreeName(outcome.name ?? '', ticket.id)
+  stateDir: string, plan: { name?: string; sessionTitle?: string } = {}, taken: (directory: string) => boolean = () => false): Execution {
+  const root = executionRoot(settings, stateDir)
+  // A Source's accept may carry a planned name too, one the model-facing schema refuses, such as `RND-421-Aboba`.
+  const asked = plan.name ?? (outcome.name && !WorktreeNameSchema.safeParse(outcome.name).success ? outcome.name : undefined)
+  const planned = asked === undefined ? undefined : PlannedNameSchema.safeParse(asked).data
+  const name = planned === undefined ? ticketWorktreeName(outcome.name ?? '', ticket.id)
+    : taken(join(root, planned)) ? `${planned}-${ticket.id.slice(0, 12)}` : planned
+  const sessionTitle = plan.sessionTitle?.trim().slice(0, 200)
   const source = ticket.origin.triggerId
   const note = outcome.note ? `\nRouting note (not the source request): ${outcome.note}` : ''
   const ruleIds = ticket.mandate.basis.rules
@@ -107,7 +123,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim()
-  return { name, directory: join(executionRoot(settings, stateDir), name), assignment }
+  return { name, directory: join(root, name), assignment, ...sessionTitle ? { sessionTitle } : {} }
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
 const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
@@ -245,9 +261,19 @@ export class DshExecutor implements Executor {
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
   }
-  /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text). */
+  /**
+   * Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text), with
+   * what plugins planned for it (H2): its title, workspace name, worker Session title and model. A planned name another ticket's
+   * directory, or any existing directory, has takes the ticket's id suffix.
+   */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
-    return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir) }
+    const trigger = sourceTrigger(this.host, ticket)
+    const plan = this.host.hooks?.plan({ ticket, outcome, ...trigger ? { trigger } : {} }) ?? {}
+    const title = plan.title?.trim().slice(0, 200)
+    const planned: Ticket = { ...ticket, ...title ? { title } : {}, ...plan.model ? { model: plan.model } : {} }
+    const taken = (directory: string) => existsSync(directory)
+      || this.host.store.tickets.list().some(other => other.id !== ticket.id && other.execution?.directory === directory)
+    return { ...planned, execution: ticketExecution(planned, outcome, this.host.store.settings(), this.host.machine.stateDir, plan, taken) }
   }
   /**
    * Runs the configured `executor.prepare` command for a new ticket workspace in its parent directory with the ticket's
@@ -290,7 +316,8 @@ export class DshExecutor implements Executor {
       // would treat whatever a failed prepare command left behind in the directory as a prepared workspace; instead the
       // ticket is marked failed and waits until new human input or an explicit retry arrives.
       if (this.host.closing() || error instanceof Later) throw error
-      if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error)) throw error
+      const key = `launch:${assignmentId}`
+      if (!(error instanceof PrepareFailed) && this.retries(key, error, this.judged(ticket, assignmentId, key, error))) throw error
       this.launchFailed(ticketId, assignmentId, error)
     } finally { this.slots.free(ticketId) }
   }
@@ -325,7 +352,7 @@ export class DshExecutor implements Executor {
         try {
           // Recreate the worker session if it was externally deleted, or finish clearing its stale archive entry.
           if (!this.host.context.agents.get(sessionId as SessionId) || this.host.sessions.recovering(sessionId)) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', ticket.model)
+            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', sessionTitle(ticket), 'worker', ticket.model)
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
@@ -458,7 +485,7 @@ export class DshExecutor implements Executor {
     }
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', ticket.model)
+    const agent = await this.host.sessions.ensure(sessionId, workspace, sessionTitle(ticket), 'worker', ticket.model)
     if (!current()) return
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
@@ -527,7 +554,9 @@ export class DshExecutor implements Executor {
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
-      if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+      if (this.retries(assignment.id, error, this.judged(ticket, assignment.id, assignment.id, error))) {
+        this.resumeAfter(ticket.id, assignment.id, error); return
+      }
       void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
     }))
   }
@@ -563,12 +592,26 @@ export class DshExecutor implements Executor {
       (error: unknown) => { health.set({ state: 'error', detail: String(error), at: now() }) })
   }
   /**
+   * The plugins' verdict on a failed worker turn or launch (H3), with the tries under `key` so far: a switch of model is
+   * recorded on the ticket at once (`Engine.setWorkerModel`, which switches the Session), and is `switched`; one the
+   * Engine refuses counts as no verdict.
+   */
+  private judged(ticket: Ticket, assignmentId: string, key: string, error: unknown): 'retry' | 'fail' | 'switched' | undefined {
+    const verdict = this.host.hooks?.failure({ ticket, assignmentId, error, tries: this.transient.get(key) ?? 0 })
+    if (verdict === undefined || verdict === 'retry' || verdict === 'fail') return verdict
+    try { this.host.engine.setWorkerModel(ticket.id, verdict.switchTo, `The worker failed: ${String(error).slice(0, 200)}`); return 'switched' }
+    catch { return undefined }
+  }
+  /**
    * Checks whether `error` is a transient failure with retry attempts remaining under `key`, mutating `this.transient`:
    * increments the attempt counter and returns `true` when retrying, or deletes `key` from `this.transient` and returns `false` when non-transient or out of tries.
+   * A plugin's `verdict` decides first: `fail` fails now, `retry` retries a failure that is not transient too, within the
+   * tries, and `switched` retries on the new model with the tries counted afresh.
    */
-  private retries(key: string, error: unknown): boolean {
+  private retries(key: string, error: unknown, verdict?: 'retry' | 'fail' | 'switched'): boolean {
+    if (verdict === 'switched') { this.transient.set(key, 1); return true }
     const tries = this.transient.get(key) ?? 0
-    if (!transient(error) || tries >= TRANSIENT_TRIES) { this.transient.delete(key); return false }
+    if (verdict === 'fail' || (verdict !== 'retry' && !transient(error)) || tries >= TRANSIENT_TRIES) { this.transient.delete(key); return false }
     this.transient.set(key, tries + 1)
     return true
   }

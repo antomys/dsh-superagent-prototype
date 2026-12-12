@@ -14,7 +14,7 @@ import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import type { RoleModel } from '../policy.ts'
-import { initializeRoleModel } from './role-models.ts'
+import { applyRoleModel, initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
@@ -203,11 +203,21 @@ export class Sessions {
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : model ?? settings.executor.model)
+    const seeded = await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : model ?? settings.executor.model)
+    // A worker Session that exists already, such as one a retry relaunches on another model, switches to the ticket's model.
+    if (!seeded && role === 'worker' && model) await applyRoleModel(ctx, result.agent, model)
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
+  }
+  /**
+   * Switch a loaded Session to `model` from its next step (see `applyRoleModel`); one not loaded takes it at its next `ensure`.
+   * @returns whether it switched.
+   */
+  async switchModel(sessionId: string, model: RoleModel): Promise<boolean> {
+    const agent = this.ctx.agents.get(sessionId as SessionId)
+    return agent ? await applyRoleModel(this.ctx, agent, model) : false
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {

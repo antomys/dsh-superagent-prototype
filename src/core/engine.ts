@@ -164,6 +164,14 @@ export class Engine {
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
   retryTicket(ticketId: string, model?: WorkerModel): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId, model)) }
+  /**
+   * Set an open ticket's worker model, for `reason`, without ending its Assignment: its running worker Session switches at its
+   * next step. Emits `ticket.model`.
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  setWorkerModel(ticketId: string, model: WorkerModel, reason: string): Ticket {
+    return this.repo.atomic(() => this.tickets.setModel(ticketId, model, reason))
+  }
 
   // The Executor
 
@@ -266,9 +274,9 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'operatorMessage'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'setWorkerModel' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply' | 'setWorkerModel'>

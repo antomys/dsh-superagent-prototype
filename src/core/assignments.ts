@@ -2,7 +2,8 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { busySinceReport, isMergeInput, latestAssignment, liveTicket, runningAssignment, tracksInputRead, unreadMergeIds, waitsForPerson } from './model.ts'
-import type { ReportState, Ticket } from './model.ts'
+import { optionLabel } from './model.ts'
+import type { AttentionOption, ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -17,8 +18,10 @@ export interface WorkerReport {
   askedBy?: string
   /** The person's question this report answers, which the worker thereby takes up; authorizes the main Session to send an answer reply. */
   answers?: string
-  /** With a new `question`: the discrete answers it offers, besides a free-text one. */
-  options?: string[]
+  /** With a new `question`: the discrete answers it offers, besides a free-text one; each a label or a label with what it means. */
+  options?: (string | AttentionOption)[]
+  /** With a new `question`: markdown context for the person, such as findings and links. */
+  context?: string
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 
@@ -128,7 +131,7 @@ export class Assignments extends EnginePart {
     const at = this.now(), wasWaiting = waitsForPerson(ticket)
     const previous = ticket.attention
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}),
-      ...(report.options?.length ? { options: report.options } : {}) })
+      ...(report.options?.length ? { options: report.options } : {}), ...(report.context ? { context: report.context } : {}) })
     const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
     if (attention) ticket.attention = attention
@@ -151,6 +154,9 @@ export class Assignments extends EnginePart {
       })
     }
     this.repo.tickets.save(ticket)
+    const newQuestion = attention && attention !== previous ? { question: attention.question,
+      ...attention.options?.length ? { options: attention.options.map(optionLabel) } : {} } : {}
+    this.emit('assignment.reported', { ticketId, assignmentId: assignment.id, state, summary: report.summary, ...newQuestion })
     // A ticket that follows Threads ends with them: a ready report ends it only once followsDone holds, with that outcome.
     const ready = !ticket.follows?.length ? 'completed' : this.tickets.followsDone(ticket)?.outcome
     // A dropped report after a close the ticket deferred ends it as the close did, which its final notice tells.

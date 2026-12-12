@@ -1,16 +1,20 @@
 /** Coordinates periodic and on-demand orchestration passes that drive due effects and Engine evaluations. */
-import type { Engine, ReceiveResult, Trigger } from '../core/index.ts'
+import type { AssessmentOutcome, Engine, ReceiveResult, Trigger } from '../core/index.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { Effects } from './effects.ts'
 
 export interface PassesHost {
-  readonly engine: Pick<Engine, 'receive' | 'evaluateDue'>
+  readonly engine: Pick<Engine, 'receive' | 'evaluateDue' | 'decide'>
   readonly effects: Pick<Effects, 'kick' | 'idle'>
   readonly health: HealthEntry
   readonly lifetime: AbortSignal
   configured(): boolean
   closing(): boolean
+  /** Logs an accept a Source asked for that the Engine refused. */
+  warn?(error: unknown): void
 }
+/** What a Source accepts its own Trigger as, at once and without an Eval (see `Passes.receive`). */
+export type AcceptPlan = Omit<Extract<AssessmentOutcome, { kind: 'accept' }>, 'kind' | 'reason' | 'rules' | 'audit'> & { reason?: string }
 
 const now = (): string => new Date().toISOString()
 
@@ -31,9 +35,18 @@ export class Passes {
     clearInterval(this.timer)
     return Promise.allSettled([this.pumping, this.pumpAgain])
   }
-  receive(trigger: Trigger): ReceiveResult {
+  /**
+   * Store a Trigger and schedule a pass. With `accept`, a newly stored Trigger is accepted at once as a ticket through a direct
+   * Eval, before the pass could start an Eval of it, so no assessment ever runs for it; the gate still applies. An accept the
+   * Engine refuses, such as for a sender the Policy does not admit, is logged and leaves the Trigger to the usual Eval.
+   */
+  receive(trigger: Trigger, accept?: AcceptPlan): ReceiveResult {
     if (this.host.closing()) throw new Error('Orchestrator is stopping')
     const result = this.host.engine.receive(trigger)
+    if (result === 'stored' && accept) {
+      const { reason = `Accepted by its ${trigger.source} Source`, ...plan } = accept
+      try { this.host.engine.decide(trigger.id, { kind: 'accept', reason, ...plan }) } catch (error) { this.host.warn?.(error) }
+    }
     if (result === 'stored') this.request()
     return result
   }

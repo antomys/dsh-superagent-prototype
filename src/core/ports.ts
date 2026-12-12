@@ -99,6 +99,12 @@ export interface DomainEvents {
   /** A person's follow-up that reached tickets and that an earlier version also queued for Eval left the queue. */
   'trigger.followup': { triggerId: string }
   'policy.changed': { from: string; to: string }
+  /** A report was recorded on an Assignment; `question` and `options` (labels) when it asked a person something new. */
+  'assignment.reported': { ticketId: string; assignmentId: string; state: string; summary: string; question?: string; options?: string[] }
+  /** A person retried the ticket: `assignmentId` is the new Assignment, `model` the worker model it was retried on. */
+  'ticket.retried': { ticketId: string; assignmentId: string; model?: WorkerModel }
+  /** The ticket's worker model changed without a new Assignment (see `Engine.setWorkerModel`), or with a retry. */
+  'ticket.model': { ticketId: string; model: WorkerModel; reason: string }
 }
 export type DomainEvent = { [K in keyof DomainEvents]: { type: K; at: string; data: DomainEvents[K] } }[keyof DomainEvents]
 

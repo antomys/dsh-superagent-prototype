@@ -11,10 +11,13 @@ export async function resolveRoleModel(ctx: Context, model: RoleModel): Promise<
   return { provider: value.provider, model: value.model, ...(value.reasoningEffort ? { reasoningEffort: value.reasoningEffort } : {}) }
 }
 
-/** Seed a role's configured model onto a brand-new session before its first request, leaving later manual or durable selections intact. */
-export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null): Promise<void> {
-  if (!model) return
-  if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return
+/**
+ * Seed a role's configured model onto a brand-new session before its first request, leaving later manual or durable selections intact.
+ * @returns whether it seeded the model.
+ */
+export async function initializeRoleModel(ctx: Context, agent: Agent, model: RoleModel | null): Promise<boolean> {
+  if (!model) return false
+  if (agent.session.requestHeader() || agent.session.snapshotEvents().some(event => event.type === 'model/selection')) return false
   const selected = await resolveRoleModel(ctx, model)
   // Avoid selectModel because it mutates the global DSH default; inject the selection for the initial request only.
   agent.session.append('model/selection', selected)
@@ -41,4 +44,31 @@ export async function initializeRoleModel(ctx: Context, agent: Agent, model: Rol
     return () => disposers.forEach(dispose => dispose())
   })
   await ctx.sessionPersistence.flush()
+  return true
+}
+/** DSH's per-agent model choice (`agent.model`), which DSH releases before 0.2.2 lack. */
+interface AgentModel { current(): Readonly<ModelSelection> | undefined; select(selection: Readonly<ModelSelection>): void }
+/** The selection an existing Session runs its next step on: the latest recorded selection, else its latest request's. */
+function currentSelection(agent: Agent): Readonly<ModelSelection> | undefined {
+  const model = (agent as { model?: AgentModel }).model
+  if (model) return model.current()
+  const selected = agent.session.snapshotEvents().filter(event => event.type === 'model/selection').at(-1)
+  return (selected?.data as ModelSelection | undefined) ?? agent.session.requestHeader()?.config
+}
+/**
+ * Switch an existing Session to `model` from its next step when it runs on another one, through the agent's own model choice
+ * (`agent.model.select`, a durable `model/selection`), never `sessionController.selectModel`, which also saves DSH's global
+ * default. An effort left unset matches any effort.
+ * @returns whether it switched.
+ */
+export async function applyRoleModel(ctx: Context, agent: Agent, model: RoleModel): Promise<boolean> {
+  const selected = await resolveRoleModel(ctx, model)
+  const current = currentSelection(agent)
+  if (current && current.provider === selected.provider && current.model === selected.model
+    && (!model.reasoningEffort || current.reasoningEffort === selected.reasoningEffort)) return false
+  const choice = (agent as { model?: AgentModel }).model
+  if (choice) choice.select(selected)
+  else agent.session.append('model/selection', selected)
+  await ctx.sessionPersistence.flush()
+  return true
 }

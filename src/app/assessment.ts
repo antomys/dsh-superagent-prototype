@@ -17,6 +17,12 @@ import type { Effects } from './effects.ts'
 
 /** Schema for a short lowercase kebab-case English ticket worktree name (1–4 words, at most 32 characters). */
 export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Meaningful short English ticket name, e.g. fix-plan-color. Translate Chinese titles into English; no Chinese, pinyin or generic ticket names. 1–4 lowercase words in kebab-case, at most 32 characters.')
+/**
+ * Schema for a workspace name a plugin chose (`TicketPlan.name`), such as `RND-421-Aboba`: path-safe and a valid git branch
+ * leaf and shell value, since it becomes the directory, `DSH_SUPERAGENT_NAME` and the branch convention's last segment.
+ */
+export const PlannedNameSchema = z.string().max(64).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/)
+  .refine(name => !name.includes('..') && !name.endsWith('.') && !name.endsWith('.lock'), 'Not a valid git branch name')
 /** Schema for the main Session's proactive candidate assessment decision (`orchestrator_eval_decide`). */
 export const AssessmentSchema = z.object({
   decision: z.enum(['accept', 'ignore', 'unavailable']),

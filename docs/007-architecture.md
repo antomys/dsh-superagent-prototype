@@ -296,6 +296,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/policy.ts` | The Policy: the settings schemas by block, the Policy version, the gate and Mandate revalidation |
 | `src/admission.ts` | The admission table's values, each cell's options and defaults, shared with the panel |
 | `src/limits.ts` | The limits of the values a person sets, which the settings schemas check and the panel's fields offer |
+| `src/plugin-api.ts` | The plugin API (`dsh-superagent/plugin-api`): `OrchestratorPluginHost`, the `orchestrator` service's type, with the hooks, Engine commands and helpers a plugin uses, and `ctx.orchestrator`'s declaration; see [Plugin API](#plugin-api) |
 | `src/kv.ts` | `KV`: every family of `kv` records with its key, its value's type and its owner, and the `Key` and `Family` types the Store and `SourceContext.state` take |
 | `src/navigation.ts` | Opens a DeepSeek Harness Session from the panel once the host's catalog lists it |
 | `src/core/model.ts` | The domain types, among them the typed Ticket and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
@@ -315,7 +316,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/index.ts` | The core's exports |
 | `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
-| `src/app/passes.ts` | Passes, the pass scheduler |
+| `src/app/passes.ts` | Passes, the pass scheduler, and a Source's accept of its own Trigger without an Eval |
+| `src/app/hooks.ts` | `PluginHooks`: the plugins' hooks, in order, run with their exceptions logged |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
@@ -326,7 +328,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
 | `src/app/settings.ts` | Settings |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
-| `src/app/questions.ts` | OperatorQuestions: the workers' open questions for a person as one question card in the main Session's chat, with no timeout; an answer reaches the worker as the operator's message |
+| `src/app/questions.ts` | OperatorQuestions: each worker's open question for a person as its own question card in the main Session's chat (a one-line question, the full question, links, context and latest report as markdown, the options with what they mean), with no timeout; an answer reaches the worker as the operator's message |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
@@ -440,7 +442,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |
 | `tests/migration.spec.ts` | The schema 11 migration: every stored record in its current shape, and the refusal of older schemas |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
-| `tests/questions.spec.ts` | The main Session's question card: its questions, re-asking when they change, answers as operator messages, skips |
+| `tests/questions.spec.ts` | The main Session's question cards: one per question, their markdown, a change leaving other cards alone, answers as operator messages, skips |
+| `tests/plugin-hooks.spec.ts` | The plugin API: a Source's accept without an Eval, ticket plans and unique planned names, plugin tools, events, failure verdicts, `setWorkerModel`, and a retry on another model switching the existing Session |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
@@ -616,6 +619,22 @@ There is no tool for dismissing an unavailable Decision, rerunning setup, refres
 Most built-in instructions live in `prompts/*.md`, with one sentence per line joined by `promptFile`. Source skills live in `skills/dsh-superagent-*/SKILL.md`. Tool descriptions and fixed notices such as restart recovery notes remain in code. Assessment instructions live only in `prompts/admission.md`.
 
 `tests/model-surface.spec.ts` checks these surfaces for drift. [004 Prompts](004-prompts.md) explains the team's editable parts.
+
+## Plugin API
+
+A companion plugin reaches dsh-superagent only through the cordis service `orchestrator` (`inject = ['orchestrator']`), the Runtime, typed `OrchestratorPluginHost` in `src/plugin-api.ts` and exported as `dsh-superagent/plugin-api` with `health`, `record`, `family` and `sourceContext`. Only that entry declares `Context.orchestrator`; the main entry does not, so a plugin that declares its own structurally equal type can still import the core types from `dsh-superagent`.
+
+- **Source host**: `sources.register(kind)` and `context(kind)`, as built-in Sources use them. `SourceContext.receive(trigger, accept)` accepts a newly stored Trigger of the Source's own kind at once as a ticket under `accept` (`title`, `scope`, `name`, `acknowledgement`, `note`, `model`) through a direct Eval, before any pass could assess it: no candidate and no model turn. The gate still applies; an accept the Engine refuses is logged and leaves the Trigger to the usual Eval.
+- **Hooks** (`hooks`, each registration returns its disposer, run in order, exceptions logged and skipped):
+  - `onEvent`: every domain event once its transaction committed, among them `assignment.reported` (state, summary, and a new question with its option labels), `ticket.retried` (the new Assignment and model) and `ticket.model`.
+  - `ticketPlan`: inside the accept, a plan of the ticket's `title`, workspace `name` (`[A-Za-z0-9._-]`, at most 64, a valid branch leaf; used as is, with the `-<id12>` suffix only when another ticket or an existing directory has it), worker Session title (`sessionTitle`, kept in `Execution`) and `model`. GitLab's `ticketBranch` and GitHub's `claimPull` match a planned name as the branch's last segment, as any name.
+  - `workerFailure`: on a worker turn's `agent/error` and a failed launch: `'fail'` fails at once, `'retry'` retries a failure that is not passing too (within the tries), `{ switchTo }` sets the ticket's model (`setWorkerModel`) and retries with the tries counted afresh.
+  - `questionItem`: changes an operator question card's item.
+  - `tools`: tools for the main Session or a worker, registered on that agent's own scope, which the tool limits do not mask.
+- **Engine commands** (`engine`): `retryTicket(id, model?)`, `stopTicket`, `operatorMessage`, `note`, `requestStatus` and `setWorkerModel(id, model, reason)`, which sets an open ticket's model without ending its Assignment; the Runtime then switches a loaded worker Session from its next step.
+- **Helpers**: `relay(id, text)` steers a message into the main Session once per id; `masterId`, `workerSessionId(ticketId)` and `ticketOfSession(sessionId)`. The panel keeps its route in the browser, so there is no ticket link to hand out.
+
+A Session that exists already takes a ticket's model through its own model choice (`agent.model.select`, a durable `model/selection`) whenever `Sessions.ensure` finds it on another model, such as on a retry on another model; never through `sessionController.selectModel`, which also saves DeepSeek Harness's default. `POST /orchestrator/api/tickets/:id/retry` takes an optional `{ model }`, checked with the provider before the stalled Assignment ends.
 
 ## Configuration reload
 

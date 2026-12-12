@@ -6,6 +6,7 @@ import type { SourceRegistry } from './registry.ts'
 import type { SetupProblem } from '../setup.ts'
 import type { Family, Key } from '../kv.ts'
 import { fill } from '../infra/text.ts'
+import type { AcceptPlan } from '../app/passes.ts'
 
 /** Fixed English health templates (`{name}` placeholders); the panel localizes each `code` in the interface language. */
 export const HEALTH_TEXT = {
@@ -38,11 +39,15 @@ export interface SourceContext {
   readonly problem?: SetupProblem | undefined
   /** Returns a Source's configuration while enabled, or undefined while disabled or uninstalled. */
   config<C extends Record<string, unknown>>(kind: string): C | undefined
-  /** Ingests a trigger into the Engine and schedules the next evaluation pass; callers should await completion before advancing read cursors. */
-  receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  /**
+   * Ingests a trigger into the Engine and schedules the next evaluation pass; callers should await completion before advancing
+   * read cursors. With `accept`, a Trigger of this Source's own kind that is new is accepted at once as a ticket under the plan,
+   * with no Eval and no model turn; the gate still applies, and a refused accept leaves it to the usual Eval.
+   */
+  receive(trigger: Trigger, accept?: AcceptPlan): ReceiveResult | Promise<ReceiveResult>
   atomic<T>(work: () => T): T
   /** Source-scoped KV records (such as read cursors); setting `undefined` removes an entry. */
-  state: { get<V>(key: Key<V>): V | undefined; set<V>(key: Key<V>, value: V | undefined): void; keys<V>(family: Family<V, never>): Key<V>[] }
+  state: { get<V>(key: Key<V>): V | undefined; set<V>(key: Key<V>, value: V | undefined): void; keys<V>(family: Family<V, never> | Key<V>): Key<V>[] }
   threads: {
     get(key: string): Thread | undefined
     subscribed(source: string): Thread[]
