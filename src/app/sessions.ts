@@ -14,7 +14,7 @@ import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import type { RoleModel } from '../policy.ts'
-import { applyRoleModel, initializeRoleModel } from './role-models.ts'
+import { applyRoleModel, initializeRoleModel, resolveRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
@@ -38,6 +38,8 @@ export interface SessionsHost {
   environment(ticket: Ticket): Variable[]
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Agent, ticket?: Ticket): Tool[]
+  /** Plugins' tools for the main Session or a worker (H5), registered after the Session's tool limits; see `Sessions.refreshPluginTools`. */
+  pluginTools?(agent: Agent, ticket?: Ticket): { name: string; description: string; schema: unknown; execute(args: any, signal: AbortSignal): Promise<unknown> }[]
 }
 
 /** What a worker and its subagents work under: the ticket, and the MCP servers whose tools they may use, as read when the worker started. */
@@ -47,7 +49,9 @@ interface WorkScope { ticketId: string; servers: string[] }
  * its skills are registered in, and the skills of one prompt revision; its work scope, when it is a worker or a worker's
  * subagent, whose binding then holds only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; work?: WorkScope; skills?: { revision: number; dispose: () => void }; subagent?: true }
+interface SessionBinding { disposers: (() => void)[]; scope?: Context; work?: WorkScope; skills?: { revision: number; dispose: () => void }; subagent?: true
+  /** The names of dsh-superagent's own tools on the agent, and the releases of the plugins' tools, once it is decorated. */
+  own?: Set<string>; plugin?: (() => void)[] }
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
@@ -173,12 +177,15 @@ export class Sessions {
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', model?: RoleModel): Promise<Agent> {
-    // Calls for one id run one after another, so two never both create it.
-    const run = (this.ensuring.get(id) ?? Promise.resolve()).catch(() => {}).then(() => this.ensureNow(id, cwd, title, role, model))
+    return this.serial(id, () => this.ensureNow(id, cwd, title, role, model))
+  }
+  /** Runs work on one Session id one after another, so two never both create it or switch its model. */
+  private async serial<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const run = (this.ensuring.get(id) ?? Promise.resolve()).catch(() => {}).then(work)
     this.ensuring.set(id, run)
     try { return await run } finally { if (this.ensuring.get(id) === run) this.ensuring.delete(id) }
   }
-  private readonly ensuring = new Map<string, Promise<Agent>>()
+  private readonly ensuring = new Map<string, Promise<unknown>>()
   /** Whether Session `id` was created under a stale archived id whose entry `ensure` still has to clear. */
   recovering(id: string): boolean { return !!this.host.store.get(KV.sessions.unarchive(id)) }
   private async ensureNow(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', model?: RoleModel): Promise<Agent> {
@@ -203,9 +210,14 @@ export class Sessions {
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
-    const seeded = await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : model ?? settings.executor.model)
+    // A ticket's model no provider takes now, such as one a plugin planned, gives way to the executor setting.
+    const usable = role === 'worker' && model ? await resolveRoleModel(ctx, model).then(() => model, (error: unknown) => {
+      this.ctx.logger.warn('dsh-superagent: worker model %s/%s of Session %s is unavailable, using the default: %s', model.provider, model.model, id, String(error))
+      return undefined
+    }) : undefined
+    const seeded = await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : usable ?? settings.executor.model)
     // A worker Session that exists already, such as one a retry relaunches on another model, switches to the ticket's model.
-    if (!seeded && role === 'worker' && model) await applyRoleModel(ctx, result.agent, model)
+    if (!seeded && usable) await applyRoleModel(ctx, result.agent, usable)
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
@@ -216,8 +228,13 @@ export class Sessions {
    * @returns whether it switched.
    */
   async switchModel(sessionId: string, model: RoleModel): Promise<boolean> {
-    const agent = this.ctx.agents.get(sessionId as SessionId)
-    return agent ? await applyRoleModel(this.ctx, agent, model) : false
+    // Switches run one after another, and one a later change of the ticket's model overtook while it resolved does nothing.
+    const ticketId = ticketOfSession(sessionId)
+    const still = () => ticketId === undefined || JSON.stringify(this.host.store.tickets.get(ticketId)?.model) === JSON.stringify(model)
+    return this.serial(sessionId, async () => {
+      const agent = this.ctx.agents.get(sessionId as SessionId)
+      return !!agent && still() && await applyRoleModel(this.ctx, agent, model, still)
+    })
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
@@ -268,16 +285,19 @@ export class Sessions {
   mayRead(sessionId: string, revision: number): boolean {
     return revision === this.promptVersion(sessionId).revision || (this.host.store.get(KV.sessions.prompts(sessionId)) ?? []).includes(revision)
   }
-  /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present. */
-  private registerTool(agent: Agent, binding: SessionBinding): RegisterTool {
+  /**
+   * Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when
+   * present; each registration returns its release.
+   */
+  private registerTool(agent: Agent): RegisterTool {
     return (name, description, schema, execute) => {
-      binding.disposers.push(agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
+      return agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
           const text = { type: 'text' as const, text: JSON.stringify(value) }
           const image = value && typeof value === 'object' && 'image' in value ? (value as { image: never }).image : undefined
           return image ? [text, { type: 'image' as const, attachment: image }] : [text]
         } },
-        execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
+        execute: (args, execution) => execute(schema.parse(args), execution.signal) })
     }
   }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
@@ -323,8 +343,10 @@ export class Sessions {
     await skillScope
     // Bail out if the agent was disposed while awaiting the skill scope.
     if (this.bindings.get(agent) !== binding) return
-    const register = this.registerTool(agent, binding)
-    for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
+    const register = this.registerTool(agent)
+    const own = host.tools(agent, ticket)
+    for (const tool of own) binding.disposers.push(register(tool.name, tool.description, tool.schema, tool.execute))
+    binding.own = new Set(own.map(tool => tool.name))
     if (master) {
       // Only tools the profile has can be named; its own tools, such as a local subagent tool, are not masked anyway.
       const parent = scopeParentOf(agent)
@@ -335,6 +357,33 @@ export class Sessions {
       // An Executor Session keeps the profile's work tools it has, which DSH requires to be known; its own tools are not masked.
       binding.work = { ticketId: ticket!.id, servers: workerMcpServers() }
       binding.disposers.push(...this.workOnly(agent, binding.work))
+    }
+    // The plugins' tools come last, under the limits and guards already in place, so a failing one leaves them standing.
+    this.pluginTools(agent, binding)
+  }
+  /** Registers the plugins' tools on every decorated main or worker Session again, such as after a plugin added or removed some. */
+  refreshPluginTools(): void {
+    for (const [agent, binding] of this.bindings) if (binding.own) this.pluginTools(agent, binding)
+  }
+  /**
+   * Replaces the plugins' tools on a decorated Session (H5): each in its own try, refused, with a warning, when its schema is not a
+   * zod schema or its name is dsh-superagent's (`orchestrator_*` or one of the Session's own tools) or one the profile has.
+   */
+  private pluginTools(agent: Agent, binding: SessionBinding): void {
+    const warn = (text: string, ...values: unknown[]) => { this.ctx.logger.warn(`dsh-superagent: ${text}`, ...values) }
+    for (const dispose of binding.plugin?.splice(0).reverse() ?? []) {
+      try { dispose() } catch (error) { warn('could not release a plugin tool: %s', String(error)) }
+    }
+    if (!this.host.pluginTools || !binding.own) return
+    const ticket = agent.id === this.host.masterId ? undefined : this.ticketOf(agent)
+    const register = this.registerTool(agent), parent = scopeParentOf(agent)
+    const taken = new Set(binding.own), plugin: (() => void)[] = binding.plugin = []
+    for (const tool of this.host.pluginTools(agent, ticket)) {
+      const refused = !(tool.schema instanceof z.ZodType) ? 'its schema is not a zod schema'
+        : tool.name.startsWith('orchestrator_') || taken.has(tool.name) || agent.ctx.tools.get(tool.name, parent) ? 'its name is taken' : undefined
+      if (refused) { warn('refused plugin tool %s on Session %s: %s', tool.name, agent.id, refused); continue }
+      try { plugin.push(register(tool.name, tool.description, tool.schema as z.ZodType, (args, signal) => tool.execute(args, signal))); taken.add(tool.name) }
+      catch (error) { warn('could not register plugin tool %s on Session %s: %s', tool.name, agent.id, String(error)) }
     }
   }
   /** Whether the main Session's `schedule_create` has a `model` parameter, which a DSH with schedule models adds. */
@@ -469,6 +518,7 @@ export class Sessions {
     if (!binding) return
     this.bindings.delete(agent)
     binding.skills?.dispose()
+    for (const dispose of binding.plugin?.splice(0) ?? []) binding.disposers.push(dispose)
     for (const dispose of binding.disposers.splice(0).reverse()) {
       try { dispose() } catch (error) { this.ctx.logger.warn('dsh-superagent could not release what it registered for a Session: %s', String(error)) }
     }

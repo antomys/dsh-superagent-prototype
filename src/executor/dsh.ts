@@ -30,6 +30,8 @@ export const ticketOfSession = (sessionId: string): string | undefined => sessio
 const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
 const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
+/** How often plugins may switch a failing worker's model within one Assignment (H3); later verdicts to switch count as none. */
+const MODEL_SWITCHES = 3
 /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
 const BACKGROUND_LIMIT_MS = 30 * 60_000
 /** How long a host stop waits for the workers' background work to stop. */
@@ -55,8 +57,6 @@ export function transient(error: unknown): boolean {
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
   return PASSING.test(text)
 }
-/** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
-const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
 export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
@@ -102,16 +102,20 @@ export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string 
 /**
  * Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. A name a
  * plugin planned (see `PlannedNameSchema`) is used as it is, with the ticket's id suffix only when `taken` says another
- * ticket or directory has it; an invalid one falls back to the accept's name. A planned `sessionTitle` names the worker Session.
+ * ticket or directory has it; an invalid one falls back to the accept's name. It never throws. A planned `sessionTitle` names
+ * the worker Session.
  */
 export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
-  stateDir: string, plan: { name?: string; sessionTitle?: string } = {}, taken: (directory: string) => boolean = () => false): Execution {
+  stateDir: string, plan: { name?: string; sessionTitle?: string } = {}, taken: (name: string, directory: string) => boolean = () => false): Execution {
   const root = executionRoot(settings, stateDir)
-  // A Source's accept may carry a planned name too, one the model-facing schema refuses, such as `RND-421-Aboba`.
-  const asked = plan.name ?? (outcome.name && !WorktreeNameSchema.safeParse(outcome.name).success ? outcome.name : undefined)
-  const planned = asked === undefined ? undefined : PlannedNameSchema.safeParse(asked).data
-  const name = planned === undefined ? ticketWorktreeName(outcome.name ?? '', ticket.id)
-    : taken(join(root, planned)) ? `${planned}-${ticket.id.slice(0, 12)}` : planned
+  const suffix = ticket.id.slice(0, 12)
+  // The first valid of: the plan's name, the accept's model-facing name (always with the suffix, as before plans), a name a
+  // Source's accept carries that only the planned-name schema takes, such as `RND-421-Aboba`, and `ticket-<id12>`.
+  const fromPlan = PlannedNameSchema.safeParse(plan.name).data
+  const named = WorktreeNameSchema.safeParse(outcome.name).data
+  const planned = fromPlan ?? (named === undefined ? PlannedNameSchema.safeParse(outcome.name).data : undefined)
+  const name = planned !== undefined ? taken(planned, join(root, planned)) ? `${planned}-${suffix}` : planned
+    : named !== undefined ? `${named}-${suffix}` : `ticket-${suffix}`
   const sessionTitle = plan.sessionTitle?.trim().slice(0, 200)
   const source = ticket.origin.triggerId
   const note = outcome.note ? `\nRouting note (not the source request): ${outcome.note}` : ''
@@ -236,6 +240,8 @@ export class DshExecutor implements Executor {
   private readonly slots: WorkerSlots
   /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
   private readonly transient = new Map<string, number>()
+  /** How often plugins switched the model of a failing worker, by the `transient` key; at most `MODEL_SWITCHES` each. */
+  private readonly switches = new Map<string, number>()
   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
   private readonly resuming = new Set<string>()
   /**
@@ -271,8 +277,9 @@ export class DshExecutor implements Executor {
     const plan = this.host.hooks?.plan({ ticket, outcome, ...trigger ? { trigger } : {} }) ?? {}
     const title = plan.title?.trim().slice(0, 200)
     const planned: Ticket = { ...ticket, ...title ? { title } : {}, ...plan.model ? { model: plan.model } : {} }
-    const taken = (directory: string) => existsSync(directory)
-      || this.host.store.tickets.list().some(other => other.id !== ticket.id && other.execution?.directory === directory)
+    // Names compare case-insensitively, as macOS directories and some Git hosts' branches do.
+    const taken = (name: string, directory: string) => existsSync(directory) || this.host.store.tickets.list().some(other => other.id !== ticket.id
+      && (other.execution?.directory === directory || other.execution?.name.toLowerCase() === name.toLowerCase()))
     return { ...planned, execution: ticketExecution(planned, outcome, this.host.store.settings(), this.host.machine.stateDir, plan, taken) }
   }
   /**
@@ -402,7 +409,7 @@ export class DshExecutor implements Executor {
    * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
-    this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
+    for (const key of [assignment.id, `launch:${assignment.id}`]) { this.transient.delete(key); this.switches.delete(key) }
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
@@ -593,14 +600,22 @@ export class DshExecutor implements Executor {
   }
   /**
    * The plugins' verdict on a failed worker turn or launch (H3), with the tries under `key` so far: a switch of model is
-   * recorded on the ticket at once (`Engine.setWorkerModel`, which switches the Session), and is `switched`; one the
-   * Engine refuses counts as no verdict.
+   * recorded on the ticket at once (`Engine.setWorkerModel`, which switches the Session), and is `switched`. A switch to the
+   * model the ticket has, one past `MODEL_SWITCHES`, or one the Engine refuses counts as no verdict.
    */
   private judged(ticket: Ticket, assignmentId: string, key: string, error: unknown): 'retry' | 'fail' | 'switched' | undefined {
     const verdict = this.host.hooks?.failure({ ticket, assignmentId, error, tries: this.transient.get(key) ?? 0 })
     if (verdict === undefined || verdict === 'retry' || verdict === 'fail') return verdict
-    try { this.host.engine.setWorkerModel(ticket.id, verdict.switchTo, `The worker failed: ${String(error).slice(0, 200)}`); return 'switched' }
-    catch { return undefined }
+    const switches = this.switches.get(key) ?? 0
+    if (switches >= MODEL_SWITCHES) return undefined
+    try {
+      if (!this.host.engine.setWorkerModel(ticket.id, verdict.switchTo, `The worker failed: ${String(error).slice(0, 200)}`)) return undefined
+    } catch (failure) {
+      this.host.context.logger.warn('dsh-superagent: a plugin\'s model switch for ticket %s was refused: %s', ticket.id, String(failure))
+      return undefined
+    }
+    this.switches.set(key, switches + 1)
+    return 'switched'
   }
   /**
    * Checks whether `error` is a transient failure with retry attempts remaining under `key`, mutating `this.transient`:
@@ -617,7 +632,9 @@ export class DshExecutor implements Executor {
   }
   /** Schedules a worker turn retry with exponential backoff after a transient provider or network error. */
   private resumeAfter(ticketId: string, assignmentId: string, error: unknown): void {
-    const tries = this.transient.get(assignmentId)!
+    const tries = this.transient.get(assignmentId)!, switches = this.switches.get(assignmentId) ?? 0
+    // A switch of model counts the tries afresh, so the request id names the switch too, or delivery would drop it as sent.
+    const requestId = switches ? `retry:${assignmentId}:s${switches}:${tries}` : `retry:${assignmentId}:${tries}`
     const text = `Your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`
     this.resuming.add(assignmentId)
     const go = () => {
@@ -632,7 +649,7 @@ export class DshExecutor implements Executor {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
-      const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue')
+      const sent = this.host.sessions.prompt(sessionId, requestId, text, 'queue')
       void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
         .catch(failure => { this.failed(ticketId, String(failure)) }))
     }

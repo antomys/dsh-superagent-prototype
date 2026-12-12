@@ -51,6 +51,8 @@ export function summaryLine(text: string): string {
   return sentence.length <= SUMMARY_CHARS ? sentence : `${sentence.slice(0, SUMMARY_CHARS - 1).trimEnd()}…`
 }
 const cut = (text: string, limit: number): string => text.length <= limit ? text : `${text.slice(0, limit).trimEnd()}…`
+/** A web link a card may carry: http or https, with nothing that would end its `<…>` destination. */
+const WEB_URL = /^https?:\/\/[^\s<>]+$/i
 /** Markdown text of a link label, with the characters that would end it escaped. */
 const label = (text: string): string => text.replace(/[[\]\\]/g, match => `\\${match}`)
 /** The links of a ticket: its conversations (an issue by its key) and the Threads it follows, such as its merge requests. */
@@ -66,7 +68,7 @@ function ticketLinks(ticket: Ticket, sources: QuestionSources): string[] {
     const meta = sources.threads?.get(follow.thread)?.meta
     if (typeof meta?.url === 'string' && meta.url) links.set(meta.url, typeof meta.label === 'string' ? meta.label : follow.thread)
   }
-  return [...links].map(([url, text]) => `[${label(text)}](${url})`)
+  return [...links].filter(([url]) => WEB_URL.test(url)).map(([url, text]) => `[${label(text)}](<${url}>)`)
 }
 /** The markdown body of a ticket's question: the ticket, the full question, its worker's context, its links and latest report. */
 export function questionDetail(ticket: Ticket, sources: QuestionSources = {}): string {
@@ -87,7 +89,8 @@ export function questionItems(tickets: Ticket[], settled: ReadonlySet<string> = 
         ? { label: optionLabel(option) } : { label: option.label, description: option.description })
       const item: QuestionItem = { id: attention.id, header: issueKey(ticket) ?? ticket.title.slice(0, 40), question: summaryLine(attention.question),
         detail: questionDetail(ticket, sources), ...options?.length ? { options } : {} }
-      return sources.decorate ? sources.decorate(ticket, item) : item
+      // A plugin's change keeps the question's id, which its answer is matched by.
+      return sources.decorate ? { ...sources.decorate(ticket, item), id: item.id } : item
     })
 }
 /** The operator's answer as the text the worker gets, or undefined when the operator skipped the question. */

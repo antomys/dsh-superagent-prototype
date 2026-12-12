@@ -17,12 +17,17 @@ export class PluginHooks implements OrchestratorHooks {
   private readonly failures: Hook<OrchestratorHooks['workerFailure']>[] = []
   private readonly questions: Hook<OrchestratorHooks['questionItem']>[] = []
   private readonly toolSets: Hook<OrchestratorHooks['tools']>[] = []
-  constructor(private readonly warn: Warn = () => {}) {}
+  /** @param toolsChanged - called after a `tools` hook was added or removed. */
+  constructor(private readonly warn: Warn = () => {}, private readonly toolsChanged: () => void = () => {}) {}
   onEvent(listener: Hook<OrchestratorHooks['onEvent']>): Dispose { return add(this.events, listener) }
   ticketPlan(fn: Hook<OrchestratorHooks['ticketPlan']>): Dispose { return add(this.plans, fn) }
   workerFailure(fn: Hook<OrchestratorHooks['workerFailure']>): Dispose { return add(this.failures, fn) }
   questionItem(fn: Hook<OrchestratorHooks['questionItem']>): Dispose { return add(this.questions, fn) }
-  tools(fn: Hook<OrchestratorHooks['tools']>): Dispose { return add(this.toolSets, fn) }
+  tools(fn: Hook<OrchestratorHooks['tools']>): Dispose {
+    const dispose = add(this.toolSets, fn)
+    this.toolsChanged()
+    return () => { dispose(); this.toolsChanged() }
+  }
 
   /** Tells every listener of a domain event. */
   emit(event: PluginEvent): void { for (const listener of [...this.events]) this.guard('onEvent', () => listener(event)) }

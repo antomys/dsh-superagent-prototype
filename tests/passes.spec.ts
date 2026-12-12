@@ -6,7 +6,7 @@ import { HealthBoard } from '../src/infra/health.ts'
 
 function passes(closing = () => false) {
   const health = new HealthBoard().claim('runtime', { state: 'starting', detail: '' })
-  const engine = { receive: vi.fn<() => 'stored' | 'duplicate'>(() => 'stored'), decide: vi.fn(), evaluateDue: vi.fn() }
+  const engine = { receive: vi.fn<() => 'stored' | 'duplicate'>(() => 'stored'), decide: vi.fn(), setAside: vi.fn(), evaluateDue: vi.fn() }
   const effects = { kick: vi.fn(), idle: vi.fn(async () => {}) }
   const warn = vi.fn()
   const value = new Passes({ engine: engine as never, effects, health, lifetime: new AbortController().signal, configured: () => true, closing, warn })
@@ -58,9 +58,9 @@ it('starts no timer once stopped, as a start-up that ends after a stop asks', as
 it('accepts a Source\'s Trigger with a direct decision before any pass, only when it is new, and leaves a refused one to Eval', async () => {
   const h = passes()
   const order: string[] = []
-  h.engine.decide.mockImplementation(() => { order.push('decide') })
+  h.engine.decide.mockImplementation(() => { order.push('decide'); return { ticketId: 'k1' } })
   h.engine.evaluateDue.mockImplementation(() => { order.push('evaluate') })
-  h.passes.receive(trigger, { title: 'RND-1 Fix', scope: 'Fix it', name: 'RND-1-Fix' })
+  expect(h.passes.receive(trigger, { title: 'RND-1 Fix', scope: 'Fix it', name: 'RND-1-Fix' })).toEqual({ received: 'stored', ticketId: 'k1' })
   await h.passes.idle()
   expect(h.engine.decide).toHaveBeenCalledWith('t1', { kind: 'accept', reason: 'Accepted by its feishu Source', title: 'RND-1 Fix', scope: 'Fix it', name: 'RND-1-Fix' })
   expect(order).toEqual(['decide', 'evaluate'])
@@ -68,6 +68,10 @@ it('accepts a Source\'s Trigger with a direct decision before any pass, only whe
   h.passes.receive(trigger, { title: 'Again', scope: 'Again' })
   expect(h.engine.decide).toHaveBeenCalledOnce()
   h.engine.decide.mockImplementationOnce(() => { throw new Error('notAdmissible') })
-  expect(h.passes.receive(trigger, { title: 'Refused', scope: 'x' })).toBe('stored')
+  expect(h.passes.receive(trigger, { title: 'Refused', scope: 'x' })).toEqual({ received: 'stored', refused: 'Error: notAdmissible' })
   expect(h.warn).toHaveBeenCalledWith(new Error('notAdmissible'))
+  expect(h.engine.setAside).not.toHaveBeenCalled()
+  h.engine.decide.mockImplementationOnce(() => { throw new Error('notAdmissible') })
+  h.passes.receive(trigger, { title: 'Refused', scope: 'x', fallback: 'drop' })
+  expect(h.engine.setAside).toHaveBeenCalledWith('t1', { code: 'acceptRefused', values: { text: 'notAdmissible' } })
 })

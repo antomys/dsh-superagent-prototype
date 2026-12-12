@@ -132,7 +132,10 @@ export class Assignments extends EnginePart {
     const previous = ticket.attention
     const ask = (question: string) => ({ id: key('attention', ticketId, question, at), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}),
       ...(report.options?.length ? { options: report.options } : {}), ...(report.context ? { context: report.context } : {}) })
-    const asked = report.question && report.question !== previous?.question ? ask(report.question) : previous
+    // The same question asked again keeps its id, and so its card, and takes the options and context it comes with now.
+    const again = report.question && previous && report.question === previous.question && (report.options?.length || report.context)
+      ? { ...previous, ...report.options?.length ? { options: report.options } : {}, ...report.context ? { context: report.context } : {} } : previous
+    const asked = report.question && report.question !== previous?.question ? ask(report.question) : again
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
     if (attention) ticket.attention = attention
     else delete ticket.attention

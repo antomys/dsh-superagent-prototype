@@ -38,7 +38,12 @@ function fake(tickets: Ticket[], state = new Map<string, unknown>(), ids = new S
       if (discussion) return page(discussions[Number(discussion[1])] ?? [])
       const detail = /merge_requests\/(\d+)(\?|$)/.exec(path)
       if (detail) { const iid = Number(detail[1]); return JSON.stringify(details[iid] ?? (mrs as { iid: number }[]).find(item => item.iid === iid)) }
-      return page(path.includes('state=opened') ? (mrs as { state: string }[]).filter(item => item.state === 'opened') : mrs)
+      // A list by iids answers the merge requests read one by one, as GitLab's `iids[]` filter does.
+      const iids = [...path.matchAll(/iids\[\]=(\d+)/g)].map(match => Number(match[1]))
+      const after = /updated_after=([^&]+)/.exec(path)?.[1]
+      const listed = iids.length ? iids.flatMap(iid => details[iid] ? [details[iid] as { state: string; updated_at: string }] : [])
+        .filter(item => !after || Date.parse(item.updated_at) > Date.parse(decodeURIComponent(after))) : mrs
+      return page(path.includes('state=opened') ? (listed as { state: string }[]).filter(item => item.state === 'opened') : listed)
     } }) },
     state: { get: (k: string) => state.get(k), set: (k: string, v: unknown) => { if (v === undefined) state.delete(k); else state.set(k, v) }, keys: (family: { prefix: string }) => [...state.keys()].filter(item => item.startsWith(family.prefix)) },
     tickets: { list: () => tickets, open: () => tickets.filter(item => !item.ended), get: (id: string) => tickets.find(item => item.id === id),
@@ -174,7 +179,7 @@ describe('GitLab merge request tracking', () => {
     h.set([], { 9: [{ id: 'd1', notes: [note(1, 'alex', later(-1000))] }] })
     h.detail(9, assigned('opened', { has_conflicts: true, target_branch: 'main' }))
     expect(await pollProject(h.ctx, gitlab, 'dev/example-service', past)).toBe(1)
-    expect(h.reads).toContain('projects/dev%2Fexample-service/merge_requests/9')
+    expect(h.reads.filter(path => path.includes('iids[]=9'))).toHaveLength(1)
     expect(await checkMergeRequests(h.ctx, gitlab, undefined, Date.now())).toBe(1)
     expect(h.received.at(-1)!.text).toContain('conflicts with main')
     h.detail(9, assigned('merged', { merged_at: later(0), updated_at: later(1000) }))
@@ -187,7 +192,16 @@ describe('GitLab merge request tracking', () => {
     h.state.clear(); (h.ctx.tickets.open()[0]!).follows = [{ thread, own: true, closed: { at: past, outcome: 'merged' } }]
     h.reads.length = 0
     await pollProject(h.ctx, gitlab, 'dev/example-service', past)
-    expect(h.reads.filter(path => path.endsWith('merge_requests/9'))).toEqual([])
+    expect(h.reads.filter(path => path.includes('iids[]'))).toEqual([])
+  })
+  it('hands problems of another account\'s merge request only to a ticket that follows it as its own', async () => {
+    const thread = 'gitlab:dev/example-service!9'
+    const h = fake([ticket('t2', 'review-x', { follows: [{ thread, own: false }] })])
+    h.subscribe(thread, 't2')
+    h.set([])
+    h.detail(9, mr(9, 'feature/other', 'opened', { author: { username: 'alex' }, has_conflicts: true, target_branch: 'main' }))
+    expect(await checkMergeRequests(h.ctx, gitlab, undefined, Date.now())).toBe(0)
+    expect(h.reads.some(path => path.includes('with_merge_status_recheck'))).toBe(false)
   })
   it('matches a branch by its last segment, with or without an issue key, and prefers an open ticket', () => {
     const named = (name: string) => ({ execution: { name } }) as never

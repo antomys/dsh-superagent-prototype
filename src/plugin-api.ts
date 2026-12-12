@@ -17,7 +17,7 @@ export { record, family } from './kv.ts'
 
 export type AcceptOutcome = Extract<AssessmentOutcome, { kind: 'accept' }>
 /** What a Source accepts its own Trigger as (H6, `SourceContext.receive(trigger, accept)`); `kind` and a default reason are filled in. */
-export type { AcceptPlan } from './app/passes.ts'
+export type { AcceptPlan, AcceptResult } from './app/passes.ts'
 /** One question of the operator's question card, as DSH's user-questions service takes it; `detail` renders as markdown. */
 export interface QuestionItem { id: string; question: string; header?: string; detail?: string; options?: { label: string; description?: string }[] }
 /** What a plugin may decide for a newly accepted ticket (H2). */
@@ -55,16 +55,29 @@ export interface OrchestratorHooks {
   workerFailure(fn: (input: { ticket: Ticket; assignmentId: string; error: unknown; tries: number }) => FailureVerdict): Dispose
   /** H4: may return a changed item; runs for every item of the card. */
   questionItem(fn: (ticket: Ticket, item: QuestionItem) => QuestionItem): Dispose
-  /** H5: tools for a main (`orchestrator`) or worker Session, read when the Session is decorated. */
+  /**
+   * H5: tools for a main (`orchestrator`) or worker Session, registered on its own scope after its tool limits, each refused
+   * with a warning when its schema is not zod or its name is dsh-superagent's (`orchestrator_*`) or the profile's. Read when the
+   * Session is decorated and again on every decorated Session whenever a `tools` hook is added or removed.
+   */
   tools(fn: (input: { role: 'orchestrator' | 'worker'; ticket?: Ticket; agent: Agent }) => PluginTool[]): Dispose
+}
+/**
+ * The Engine's commands as the service offers them: a worker model given to `retryTicket` or `setWorkerModel` is resolved with
+ * its provider before it is stored, so those return a promise then (rejecting for an unknown model); `setWorkerModel` resolves
+ * to whether the model changed.
+ */
+export type PluginEngine = Omit<Engine, 'retryTicket' | 'setWorkerModel'> & {
+  retryTicket(ticketId: string, model?: WorkerModel): Ticket | Promise<Ticket>
+  setWorkerModel(ticketId: string, model: WorkerModel, reason: string): Promise<boolean>
 }
 /** The `orchestrator` service as a plugin sees it (H0, H8). */
 export interface OrchestratorPluginHost extends SourceHost {
   readonly hooks: OrchestratorHooks
   /** The main Session's id. */
   readonly masterId: string
-  /** H8: the Engine commands a plugin may call; each throws UserError on refusal. */
-  readonly engine: Pick<Engine, 'retryTicket' | 'stopTicket' | 'operatorMessage' | 'note' | 'requestStatus' | 'setWorkerModel'>
+  /** H8: the Engine commands a plugin may call; each throws (or rejects with) UserError on refusal. */
+  readonly engine: Pick<PluginEngine, 'retryTicket' | 'stopTicket' | 'operatorMessage' | 'note' | 'requestStatus' | 'setWorkerModel'>
   /** Steers a message (JSON text) into the main Session's turn, once per id. */
   relay(id: string, text: string): void
   /** The worker Session id of a ticket. */

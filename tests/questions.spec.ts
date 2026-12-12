@@ -37,15 +37,15 @@ describe('operator question card', () => {
   })
   it('links the issue, the followed merge requests, the worker\'s context and its latest report, and lets plugins change the item', () => {
     const asked = ticket('a', { id: 'q1', question: 'Merge it?', context: 'CI is **green**.' }, {
-      follows: [{ thread: 'gitlab:dev/svc!7', own: true }],
+      follows: [{ thread: 'gitlab:dev/svc!7', own: true }, { thread: 'gitlab:x!1', own: false }],
       assignments: [{ id: 'x', state: 'running', createdAt: '2026-01-01T00:00:00.000Z', report: { state: 'progress', summary: 'Opened the MR.', at: '2026-01-01T00:00:00.000Z' } }] } as never)
-    const threads = new Map([['tracker:PROJ-1', { meta: { url: 'https://jira.example/browse/PROJ-1' } }],
+    const threads = new Map([['tracker:PROJ-1', { meta: { url: 'https://jira.example/browse/PROJ-1' } }], ['gitlab:x!1', { meta: { url: 'javascript:alert(1)' } }],
       ['gitlab:dev/svc!7', { meta: { label: 'dev/svc!7 Fix [x]', url: 'https://gitlab.example/dev/svc/-/merge_requests/7' } }]])
     const [item] = questionItems([asked], new Set(), { threads: { get: key => threads.get(key) as never },
-      decorate: (_ticket, value) => ({ ...value, header: 'Plugin' }) })
-    expect(item!.header).toBe('Plugin')
+      decorate: (_ticket, value) => ({ ...value, header: 'Plugin', id: 'changed' }) })
+    expect(item).toMatchObject({ header: 'Plugin', id: 'q1' })
     expect(item!.detail).toBe(['**Title a** · ticket `a`', 'Merge it?', 'CI is **green**.',
-      '**Links:** [PROJ-1](https://jira.example/browse/PROJ-1) · [dev/svc!7 Fix \\[x\\]](https://gitlab.example/dev/svc/-/merge_requests/7)',
+      '**Links:** [PROJ-1](<https://jira.example/browse/PROJ-1>) · [dev/svc!7 Fix \\[x\\]](<https://gitlab.example/dev/svc/-/merge_requests/7>)',
       '**Latest report** (progress): Opened the MR.'].join('\n\n'))
   })
   it('turns an answer into the worker\'s text: the options chosen and the free text; nothing for a skip', () => {

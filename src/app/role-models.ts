@@ -58,11 +58,12 @@ function currentSelection(agent: Agent): Readonly<ModelSelection> | undefined {
 /**
  * Switch an existing Session to `model` from its next step when it runs on another one, through the agent's own model choice
  * (`agent.model.select`, a durable `model/selection`), never `sessionController.selectModel`, which also saves DSH's global
- * default. An effort left unset matches any effort.
+ * default. An effort left unset matches any effort. `still`, read once the model resolved, can call the switch off.
  * @returns whether it switched.
  */
-export async function applyRoleModel(ctx: Context, agent: Agent, model: RoleModel): Promise<boolean> {
+export async function applyRoleModel(ctx: Context, agent: Agent, model: RoleModel, still: () => boolean = () => true): Promise<boolean> {
   const selected = await resolveRoleModel(ctx, model)
+  if (!still()) return false
   const current = currentSelection(agent)
   if (current && current.provider === selected.provider && current.model === selected.model
     && (!model.reasoningEffort || current.reasoningEffort === selected.reasoningEffort)) return false

@@ -5,6 +5,7 @@ import { latestAssignment, threadKey, type DomainEvent } from '../src/core/index
 import { feishuKind } from '../src/sources/feishu.ts'
 import { ticketBranch as gitlabBranch } from '../src/sources/gitlab-mr.ts'
 import { ticketBranch as githubBranch } from '../src/sources/github-pull.ts'
+import { ticketExecution } from '../src/executor/dsh.ts'
 import { feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host
@@ -28,27 +29,57 @@ it('accepts a Source\'s own Trigger at once under its plan, with no Eval or cand
   const events: string[] = []
   h.runtime.hooks.onEvent(event => { events.push(event.type) })
   const first = feishu('1', '@bot RND-421 Aboba')
-  expect(source.receive(first, { title: 'RND-421 Aboba', scope: 'Fix Aboba', name: 'RND-421-Aboba' })).toBe('stored')
+  const result = source.receive(first, { title: 'RND-421 Aboba', scope: 'Fix Aboba', name: 'RND-421-Aboba' })
   await h.runtime.idle()
   expect(h.candidates()).toEqual([])
   const thread = h.runtime.store.threads.get(threadKey(first.threads[0]!))!
   expect(thread.evaluating).toBeUndefined()
   expect(thread.pending).toEqual([])
   const [ticket] = h.runtime.store.tickets.list()
+  expect(result).toEqual({ received: 'stored', ticketId: ticket!.id })
   expect(ticket).toMatchObject({ title: 'RND-421 Aboba', execution: { name: 'RND-421-Aboba' } })
   expect(h.runtime.store.decisions.get(ticket!.decisionId)).toMatchObject({ kind: 'accept' })
   expect(events).not.toContain('eval.started')
   expect(events).toContain('ticket.created')
-  // A second ticket of that name takes its id suffix; the branch matchers find each by its own name.
-  source.receive(feishu('2', '@bot RND-421 Aboba again', { root_id: 'om_x' }), { title: 'RND-421 Aboba', scope: 'Again', name: 'RND-421-Aboba' })
+  // A second ticket of that name, in any case, takes its id suffix; the branch matchers find each by its own name.
+  source.receive(feishu('2', '@bot RND-421 Aboba again', { root_id: 'om_x' }), { title: 'RND-421 Aboba', scope: 'Again', name: 'rnd-421-aboba' })
   await h.runtime.idle()
   const second = h.runtime.store.tickets.list().find(item => item.id !== ticket!.id)!
-  expect(second.execution!.name).toBe(`RND-421-Aboba-${second.id.slice(0, 12)}`)
+  expect(second.execution!.name).toBe(`rnd-421-aboba-${second.id.slice(0, 12)}`)
   expect(gitlabBranch(ticket!, 'agent/RND-421-Aboba') && githubBranch(ticket!, 'agent/RND-421-Aboba')).toBe(true)
-  expect(gitlabBranch(second, 'agent/RND-421-Aboba') || githubBranch(second, 'agent/RND-421-Aboba')).toBe(false)
+  expect(gitlabBranch(second, 'agent/rnd-421-aboba') || githubBranch(second, 'agent/rnd-421-aboba')).toBe(false)
   expect(gitlabBranch(second, `feat/${second.execution!.name}`) && githubBranch(second, `agent/${second.execution!.name}`)).toBe(true)
   // A Source accepts only Triggers of its own kind.
   expect(() => source.receive({ ...feishu('3', '@bot x'), source: 'github' }, { title: 'x', scope: 'x' })).toThrow('cannot accept')
+})
+
+it('says why the Policy refused a Source\'s accept, and leaves the Trigger to Eval or, with fallback drop, sets it aside', async () => {
+  const source = h.runtime.context(feishuKind)
+  const guest = (id: string) => feishu(id, '@bot do it', { sender_id: 'ou_guest', root_id: `om_root${id}` })
+  const dropped = guest('4')
+  expect(source.receive(dropped, { title: 'x', scope: 'x', fallback: 'drop' })).toEqual({ received: 'stored', refused: 'notAdmissible' })
+  const thread = h.runtime.store.threads.get(threadKey(dropped.threads[0]!))!
+  expect(thread.pending).toEqual([])
+  const decision = h.runtime.store.decisions.get(h.runtime.store.triggers.disposition(dropped.id)!.decisionId!)!
+  expect(decision).toMatchObject({ kind: 'ignore', reason: [{ code: 'acceptRefused' }] })
+  const kept = guest('5')
+  expect(source.receive(kept, { title: 'x', scope: 'x' })).toEqual({ received: 'stored', refused: 'notAdmissible' })
+  expect(h.runtime.store.triggers.disposition(kept.id)?.decisionId).toBeUndefined()
+  expect(h.runtime.store.tickets.list()).toEqual([])
+})
+
+it('names a workspace from the first valid name, and never fails an accept on one', () => {
+  const ticket = { id: 'abcdef0123456789', origin: { triggerId: 't' }, mandate: { strength: 'explicit', basis: {} } } as never
+  const settings = { executor: { directory: '/work' }, policy: { rules: [] } } as never
+  const name = (outcome: string | undefined, plan?: string, taken = false) =>
+    ticketExecution(ticket, { kind: 'accept', title: 'x', scope: 'x', reason: 'x', ...outcome ? { name: outcome } : {} }, settings, '/state',
+      plan ? { name: plan } : {}, () => taken).name
+  expect(name('fix-bug', 'RND-1-Fix')).toBe('RND-1-Fix')
+  expect(name('fix-bug', 'RND-1-Fix', true)).toBe('RND-1-Fix-abcdef012345')
+  expect(name('fix-bug', '../etc')).toBe('fix-bug-abcdef012345')
+  expect(name('RND-2-Fix', 'bad name')).toBe('RND-2-Fix')
+  expect(name('no such name!', 'x.lock')).toBe('ticket-abcdef012345')
+  expect(name(undefined)).toBe('ticket-abcdef012345')
 })
 
 it('lets a plan name the ticket, its workspace, its worker Session and its model, and adds plugin tools to the worker', async () => {
@@ -60,6 +91,37 @@ it('lets a plan name the ticket, its workspace, its worker Session and its model
   expect(ticket).toMatchObject({ title: 'RND-421 Aboba', model: MODEL, execution: { name: 'RND-421-Aboba', sessionTitle: 'RND-421 Aboba-work' } })
   expect(h.controller.rename).toHaveBeenCalledWith({ sessionId, title: 'RND-421 Aboba-work' })
   expect(await h.runTool(sessionId, 'plus_echo', { text: 'hi' })).toEqual({ echoed: 'hi' })
+})
+
+it('refuses plugin tools that would take dsh-superagent\'s names or have no zod schema, and adds and removes them on live Sessions', async () => {
+  const { sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const tool = (name: string, schema: unknown = z.object({})) => ({ name, description: name, schema, execute: async () => ({ name }) })
+  const report = h.tools.get(sessionId)!.get('orchestrator_report')
+  const dispose = h.runtime.hooks.tools(({ role }) => role === 'worker'
+    ? [tool('orchestrator_report'), tool('orchestrator_new'), tool('plus_bad', { type: 'object' }), tool('plus_ok')] : [tool('plus_main')])
+  const own = h.tools.get(sessionId)!
+  expect([...own.keys()].filter(name => name.startsWith('plus_'))).toEqual(['plus_ok'])
+  expect(own.get('orchestrator_report')).toBe(report)
+  expect(own.has('orchestrator_new')).toBe(false)
+  expect(h.tools.get(h.runtime.masterId)!.has('plus_main')).toBe(true)
+  dispose()
+  expect(own.has('plus_ok') || h.tools.get(h.runtime.masterId)!.has('plus_main')).toBe(false)
+  expect(own.get('orchestrator_report')).toBe(report)
+})
+
+it('checks a model a plugin hands the Engine, and a planned model no provider takes gives way to the default', async () => {
+  const llm = h.ctx.get('llm' as never) as unknown as { resolveCallConfig: ReturnType<typeof vi.fn> }
+  llm.resolveCallConfig.mockImplementation(async (value: { provider: string }) => {
+    if (value.provider === 'bogus') throw new Error('unknown provider')
+    return value
+  })
+  h.runtime.hooks.ticketPlan(() => ({ model: { provider: 'bogus', model: 'x' } }))
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  expect(latestAssignment(h.runtime.store.tickets.get(ticket.id)!)!.state).toBe('running')
+  expect(agent(sessionId).session.append).not.toHaveBeenCalledWith('model/selection', { provider: 'bogus', model: 'x' })
+  await expect(h.runtime.engine.setWorkerModel(ticket.id, { provider: 'bogus', model: 'y' }, 'x')).rejects.toThrow('unknown provider')
+  await expect(h.runtime.engine.retryTicket(ticket.id, { provider: 'bogus', model: 'y' })).rejects.toThrow('unknown provider')
+  expect(h.runtime.store.tickets.get(ticket.id)!.model).toEqual({ provider: 'bogus', model: 'x' })
 })
 
 it('tells plugins of reports, retries and model changes, retries on a model over HTTP, and switches the existing Session', async () => {
@@ -96,32 +158,38 @@ it('sets a running worker\'s model without a new Assignment, and its Session tak
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const worker = agent(sessionId)
   worker.model = { current: () => ({ provider: 'old', model: 'one' }), select: vi.fn() }
-  h.runtime.engine.setWorkerModel(ticket.id, MODEL, 'harder than it looked')
+  expect(await h.runtime.engine.setWorkerModel(ticket.id, MODEL, 'harder than it looked')).toBe(true)
+  expect(await h.runtime.engine.setWorkerModel(ticket.id, MODEL, 'again')).toBe(false)
   await vi.waitFor(() => expect(worker.model!.select).toHaveBeenCalledWith(MODEL))
   expect(h.runtime.store.tickets.get(ticket.id)).toMatchObject({ model: MODEL, assignments: [{ state: 'running' }] })
   // A Session without DSH's agent.model gets the same durable selection event.
   delete worker.model
-  h.runtime.engine.setWorkerModel(ticket.id, { provider: 'google', model: 'gemini' }, 'cheaper')
+  await h.runtime.engine.setWorkerModel(ticket.id, { provider: 'google', model: 'gemini' }, 'cheaper')
   await vi.waitFor(() => expect(worker.session.append).toHaveBeenCalledWith('model/selection', { provider: 'google', model: 'gemini' }))
 })
 
-it('lets a plugin switch a failing worker to another model, or fail it at once', async () => {
+it('lets a plugin switch a failing worker to another model, each switch going on afresh, at most three times', async () => {
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const fail = (error: unknown) => { h.ctx.emit('agent/error', { agent: h.agents.get(sessionId), turn: 1, step: 1, error } as never) }
-  const seen: number[] = []
-  const dispose = h.runtime.hooks.workerFailure(({ tries }) => { seen.push(tries); return { switchTo: MODEL } })
+  const A = MODEL, B = { provider: 'google', model: 'gemini' }
+  const verdicts = [A, A, B, A, B]
+  const dispose = h.runtime.hooks.workerFailure(() => ({ switchTo: verdicts.shift()! }))
+  const resumed = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === sessionId && call.text.includes('Your last turn failed'))
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     // Not a passing failure, and still the worker goes on, on the new model.
     fail(new Error('insufficient_quota'))
-    expect(h.runtime.store.tickets.get(ticket.id)!.model).toEqual(MODEL)
-    await vi.advanceTimersByTimeAsync(15_000)
-    expect(h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('Your last turn failed'))).toBe(true)
+    expect(h.runtime.store.tickets.get(ticket.id)!.model).toEqual(A)
+    await vi.advanceTimersByTimeAsync(60_000)
+    // A switch to the model it has is no verdict: a passing failure goes on as such.
+    for (const _ of [1, 2, 3, 4]) { fail(Object.assign(new Error('Service Unavailable'), { status: 503 })); await vi.advanceTimersByTimeAsync(60_000) }
+    // Each went on with its own message, the last after the third switch, as a passing failure.
+    expect(resumed()).toHaveLength(5)
+    expect(h.runtime.store.tickets.get(ticket.id)!.model).toEqual(A)
   } finally { vi.useRealTimers() }
   expect(latestAssignment(h.runtime.store.tickets.get(ticket.id)!)!.report).toBeUndefined()
   dispose()
   h.runtime.hooks.workerFailure(() => 'fail')
   fail(Object.assign(new Error('Service Unavailable'), { status: 503 }))
   await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(ticket.id)!)!.report).toMatchObject({ state: 'failed' }))
-  expect(seen).toEqual([0])
 })

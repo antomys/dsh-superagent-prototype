@@ -9,6 +9,7 @@ import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets } from './tickets.ts'
+import type { Reason } from './reasons.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
@@ -149,6 +150,12 @@ export class Engine {
    */
   dismiss(decisionId: string): Decision { return this.repo.atomic(() => this.evals.dismiss(decisionId)) }
   /**
+   * Take a queued Trigger off its Thread's queue for `reason` with an `ignore` Decision, so no Eval assesses it: see `Evals.setAside`.
+   * @returns false when it is not queued.
+   * @throws UserError when the Trigger is unknown.
+   */
+  setAside(triggerId: string, reason: Reason): boolean { return this.repo.atomic(() => this.evals.setAside(triggerId, reason)) }
+  /**
    * Drop every ticket's Subscription to a Thread, until a new Decision subscribes one again.
    * @returns whether a Subscription was dropped.
    */
@@ -167,9 +174,10 @@ export class Engine {
   /**
    * Set an open ticket's worker model, for `reason`, without ending its Assignment: its running worker Session switches at its
    * next step. Emits `ticket.model`.
+   * @returns whether the model changed: the same model again changes nothing.
    * @throws UserError when the ticket is unknown or has ended.
    */
-  setWorkerModel(ticketId: string, model: WorkerModel, reason: string): Ticket {
+  setWorkerModel(ticketId: string, model: WorkerModel, reason: string): boolean {
     return this.repo.atomic(() => this.tickets.setModel(ticketId, model, reason))
   }
 

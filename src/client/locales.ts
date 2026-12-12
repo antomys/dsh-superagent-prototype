@@ -602,6 +602,7 @@ const TEXT = {
   'reason.channelIgnored': ['来源已不再监听这个对话', 'The Source no longer listens to this conversation'],
   'reason.hostRestarted': ['dsh-superagent 重启', 'dsh-superagent restarted'],
   'reason.retried': ['人工重试', 'Retried by a person'],
+  'reason.acceptRefused': ['来源直接接受，但策略拒绝：{text}', 'Its Source accepted it, and the Policy refused: {text}'],
   'reason.completed': ['已完成', 'Completed'],
   'reason.dropped': ['无需处理，已关闭', 'No action needed; closed'],
   'reason.merged': ['PR 已合并', 'PR merged'],

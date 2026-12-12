@@ -7,7 +7,7 @@ import type { SourceContext } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Family, Key } from '../kv.ts'
 import type { Outbox } from './outbox.ts'
-import type { AcceptPlan } from './passes.ts'
+import type { AcceptPlan, AcceptResult } from './passes.ts'
 import type { Store } from './store.ts'
 
 export interface SourceContextDeps {
@@ -25,7 +25,7 @@ export interface SourceContextDeps {
   /** Why setup found no Feishu bot even though the Feishu Source names a CLI. */
   readonly feishuProblem?: SetupProblem | undefined
   /** Hands a Trigger to the Engine and schedules the pass that assesses it, or accepts it at once (see `Passes.receive`). */
-  receive(trigger: Trigger, accept?: AcceptPlan): ReceiveResult | Promise<ReceiveResult>
+  receive(trigger: Trigger, accept?: AcceptPlan): ReceiveResult | AcceptResult | Promise<ReceiveResult | AcceptResult>
 }
 
 /**
@@ -45,11 +45,11 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       const instance = deps.sources.instance<C>(id)
       return instance?.enabled ? instance.config : undefined
     },
-    receive: (trigger, accept) => {
+    receive: ((trigger: Trigger, accept?: AcceptPlan) => {
       // A Source accepts only its own Triggers.
       if (accept && trigger.source !== kind.kind) throw new Error(`The ${kind.kind} Source cannot accept a ${trigger.source} Trigger`)
       return accept ? deps.receive(trigger, accept) : deps.receive(trigger)
-    },
+    }) as SourceContext['receive'],
     atomic: work => store.atomic(work),
     state: {
       get: name => store.get(name),

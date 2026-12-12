@@ -836,7 +836,7 @@ describe('what a worker read', () => {
     h.runtime.engine.bindThread(one.ticket.id, pr, true)
     h.runtime.engine.report(one.ticket.id, { state: 'waiting', summary: 'Waiting for PR' })
     // The session has accepted and flushed the message, but the ticket does not get the delivery receipt.
-    vi.spyOn(h.runtime.engine, 'inputsDelivered').mockImplementationOnce(() => { throw new Error('Interrupted before acknowledgement') })
+    vi.spyOn(h.runtime.core, 'inputsDelivered').mockImplementationOnce(() => { throw new Error('Interrupted before acknowledgement') })
     h.runtime.engine.threadClosed(pr, 'merged', new Date().toISOString())
     await h.runtime.idle()
     const copies = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.text.includes('github:7 was merged'))

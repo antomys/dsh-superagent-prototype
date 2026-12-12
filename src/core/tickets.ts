@@ -195,17 +195,18 @@ export class Tickets extends EnginePart {
   }
   /**
    * Set an open ticket's worker model without ending its Assignment: the running worker switches at its next step, and any
-   * later Session start uses it (see `Sessions.ensure`). The same model again changes nothing.
+   * later Session start uses it (see `Sessions.ensure`).
+   * @returns whether the model changed: the same model again changes nothing.
    * @throws UserError when the ticket is unknown or has ended.
    */
-  setModel(ticketId: string, model: WorkerModel, reason: string): Ticket {
+  setModel(ticketId: string, model: WorkerModel, reason: string): boolean {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
-    if (JSON.stringify(ticket.model) === JSON.stringify(model)) return ticket
+    if (JSON.stringify(ticket.model) === JSON.stringify(model)) return false
     ticket.model = model; ticket.updatedAt = this.now()
     this.repo.tickets.save(ticket)
     this.emit('ticket.model', { ticketId, model, reason })
-    return ticket
+    return true
   }
   /**
    * Drops a ticket's Subscription to a Thread its worker found unrelated, and hands back, with `reason`, the person's messages there that the ticket decides.

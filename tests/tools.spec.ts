@@ -140,8 +140,8 @@ it('routes several triggers in one call, in order, and answers a refused or fail
   for (const trigger of [thanks, request, other, more]) h.runtime.receive(trigger)
   await h.runtime.idle()
   // One attach fails unexpectedly, as a busy database would.
-  const attach = h.runtime.engine.attach.bind(h.runtime.engine)
-  vi.spyOn(h.runtime.engine, 'attach').mockImplementation((ticketId, triggerId, note) => {
+  const attach = h.runtime.core.attach.bind(h.runtime.core)
+  vi.spyOn(h.runtime.core, 'attach').mockImplementation((ticketId, triggerId, note) => {
     if (triggerId === more.id) throw new Error('database is locked')
     return attach(ticketId, triggerId, note)
   })

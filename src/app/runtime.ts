@@ -13,7 +13,7 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, reasonText, type EngineForSettings, type ReceiveResult, type Ticket, type Trigger, type WorkerModel } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -41,7 +41,7 @@ import { Setup } from './setup.ts'
 import { OperatorQuestions } from './questions.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext } from '../sources/host.ts'
-import type { OrchestratorPluginHost } from '../plugin-api.ts'
+import type { OrchestratorPluginHost, PluginEngine } from '../plugin-api.ts'
 import { PluginHooks } from './hooks.ts'
 import { Sessions } from './sessions.ts'
 import { resolveRoleModel } from './role-models.ts'
@@ -50,10 +50,20 @@ import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
-import type { Tool } from './tools/tool.ts'
 
 // Plugins interact with dsh-superagent exclusively through the `orchestrator` service, typed by src/plugin-api.ts.
 const now = (): string => new Date().toISOString()
+/** A view of `core` that inherits its commands and checks a worker model with `resolve` before storing it. */
+function pluginEngine(core: Engine, resolve: (model: WorkerModel) => Promise<unknown>): PluginEngine {
+  return Object.assign(Object.create(core) as Engine, {
+    retryTicket: (ticketId: string, model?: WorkerModel) => model
+      ? resolve(model).then(() => core.retryTicket(ticketId, model)) : core.retryTicket(ticketId),
+    setWorkerModel: async (ticketId: string, model: WorkerModel, reason: string) => {
+      await resolve(model)
+      return core.setWorkerModel(ticketId, model, reason)
+    },
+  })
+}
 
 /** How often the main Session's question card is brought in step with the workers' open questions. */
 const QUESTION_SYNC_MS = 3000
@@ -75,7 +85,13 @@ export class Runtime extends Service implements OrchestratorPluginHost {
   readonly executor: DshExecutor
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
-  readonly engine: Engine
+  /** The Engine as the parts of dsh-superagent use it. */
+  readonly core: Engine
+  /**
+   * The Engine as plugins and people reach it through the service (H8): the Engine's own commands, but a worker model given to
+   * `retryTicket` or `setWorkerModel` is resolved with its provider first, and the command then returns a promise.
+   */
+  readonly engine: PluginEngine
   readonly passes: Passes
   readonly ready: Promise<void>
   /** The extension hooks plugins register (see src/plugin-api.ts). */
@@ -104,7 +120,9 @@ export class Runtime extends Service implements OrchestratorPluginHost {
     let opened: Store | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
-      const hooks = this.hooks = new PluginHooks((message, error) => { ctx.logger.warn(message, String(error)) })
+      // A plugin that adds or removes tools changes them on the Sessions decorated already.
+      const hooks = this.hooks = new PluginHooks((message, error) => { ctx.logger.warn(message, String(error)) },
+        () => { this.sessions?.refreshPluginTools() })
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
@@ -131,21 +149,21 @@ export class Runtime extends Service implements OrchestratorPluginHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
-        tools: (agent, ticket) => [...ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
-          ...hooks.toolsFor({ role: ticket ? 'worker' : 'orchestrator', agent, ...ticket ? { ticket } : {} }) as Tool[]] })
-      const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
+        tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent),
+        pluginTools: (agent, ticket) => hooks.toolsFor({ role: ticket ? 'worker' : 'orchestrator', agent, ...ticket ? { ticket } : {} }) })
+      const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.core.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
-      this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
+      this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.core }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger), hooks })
-      this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
+      this.assessor = new MasterAssessor({ get engine() { return runtime.core }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources)
-      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+      const engine = this.core = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome), emit: event => {
           // Plugins hear of committed changes only; a worker Session switches to a model set without a new Assignment.
           store.afterCommit(() => { hooks.emit(event) })
@@ -170,9 +188,10 @@ export class Runtime extends Service implements OrchestratorPluginHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
+      this.engine = pluginEngine(engine, model => resolveRoleModel(ctx, model))
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger),
-        decide: (triggerId, outcome) => engine.decide(triggerId, outcome), evaluateDue }, effects, warn: report,
+        decide: (triggerId, outcome) => engine.decide(triggerId, outcome), setAside: (triggerId, reason) => engine.setAside(triggerId, reason), evaluateDue }, effects, warn: report,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
@@ -211,8 +230,8 @@ export class Runtime extends Service implements OrchestratorPluginHost {
   }
   checkSetup(): void { this.setup.check() }
   receive(trigger: Trigger): ReceiveResult { return this.passes.receive(trigger) }
-  /** Steers a message (JSON text) into the main Session's turn, once per id. */
-  relay(id: string, text: string): void { this.sessions.relay(id, text) }
+  /** Steers a plugin's message (JSON text) into the main Session's turn, once per id, under ids of their own (`plugin:<id>`). */
+  relay(id: string, text: string): void { this.sessions.relay(`plugin:${id}`, text) }
   workerSessionId(ticketId: string): string { return workerSessionId(ticketId) }
   ticketOfSession(sessionId: string): string | undefined { return ticketOfSession(sessionId) }
   idle(): Promise<void> { return this.passes.idle() }
@@ -239,7 +258,7 @@ export class Runtime extends Service implements OrchestratorPluginHost {
     this.effects.start()
     // Workers' questions for a person wait as cards in the main Session's chat until answered (see OperatorQuestions).
     const links = this.links()
-    const questions = new OperatorQuestions({ context: this.ctx, store: this.store, engine: this.engine, masterId: this.masterId,
+    const questions = new OperatorQuestions({ context: this.ctx, store: this.store, engine: this.core, masterId: this.masterId,
       threads: this.store.threads, link: channel => links(channel).url || undefined, decorate: (ticket, item) => this.hooks.question(ticket, item) })
     const asking = setInterval(() => { try { questions.sync() } catch { /* The next tick tries again. */ } }, QUESTION_SYNC_MS)
     asking.unref?.()
@@ -248,7 +267,7 @@ export class Runtime extends Service implements OrchestratorPluginHost {
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
+    const { store, sources, prompts, sessions, settings, core: engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
     return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
