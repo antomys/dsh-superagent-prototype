@@ -1,16 +1,26 @@
 /** Coordinates periodic and on-demand orchestration passes that drive due effects and Engine evaluations. */
-import type { Engine, ReceiveResult, Trigger } from '../core/index.ts'
+import { UserError, type AssessmentOutcome, type Engine, type ReceiveResult, type Trigger } from '../core/index.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import type { Effects } from './effects.ts'
 
 export interface PassesHost {
-  readonly engine: Pick<Engine, 'receive' | 'evaluateDue'>
+  readonly engine: Pick<Engine, 'receive' | 'evaluateDue' | 'decide' | 'setAside'>
   readonly effects: Pick<Effects, 'kick' | 'idle'>
   readonly health: HealthEntry
   readonly lifetime: AbortSignal
   configured(): boolean
   closing(): boolean
+  /** Logs an accept a Source asked for that the Engine refused. */
+  warn?(error: unknown): void
 }
+/**
+ * What a Source accepts its own Trigger as, at once and without an Eval (see `Passes.receive`); `fallback` says what becomes
+ * of a Trigger whose accept the Engine refuses: `eval` (the default) leaves it to the usual Eval, `drop` sets it aside.
+ */
+export type AcceptPlan = Omit<Extract<AssessmentOutcome, { kind: 'accept' }>, 'kind' | 'reason' | 'rules' | 'audit'>
+  & { reason?: string; fallback?: 'eval' | 'drop' }
+/** What came of a Source's accept: what the Engine did with the Trigger, the ticket it started, or why it refused. */
+export interface AcceptResult { received: ReceiveResult; ticketId?: string; refused?: string }
 
 const now = (): string => new Date().toISOString()
 
@@ -31,11 +41,36 @@ export class Passes {
     clearInterval(this.timer)
     return Promise.allSettled([this.pumping, this.pumpAgain])
   }
-  receive(trigger: Trigger): ReceiveResult {
+  /**
+   * Store a Trigger and schedule a pass. With `accept`, a newly stored Trigger is accepted at once as a ticket through a direct
+   * Eval, before the pass could start an Eval of it, so no assessment ever runs for it; the gate still applies. An accept the
+   * Engine refuses, such as for a sender the Policy does not admit, is logged and, by `fallback`, leaves the Trigger to the
+   * usual Eval or sets it aside with an `ignore` Decision.
+   */
+  receive(trigger: Trigger): ReceiveResult
+  receive(trigger: Trigger, accept: AcceptPlan): AcceptResult
+  receive(trigger: Trigger, accept?: AcceptPlan): ReceiveResult | AcceptResult
+  receive(trigger: Trigger, accept?: AcceptPlan): ReceiveResult | AcceptResult {
     if (this.host.closing()) throw new Error('Orchestrator is stopping')
-    const result = this.host.engine.receive(trigger)
-    if (result === 'stored') this.request()
-    return result
+    const received = this.host.engine.receive(trigger)
+    let outcome: AcceptResult = { received }
+    if (received === 'stored' && accept) {
+      const { reason = `Accepted by its ${trigger.source} Source`, fallback = 'eval', ...plan } = accept
+      try {
+        const decision = this.host.engine.decide(trigger.id, { kind: 'accept', reason, ...plan })
+        outcome = { received, ...decision.ticketId ? { ticketId: decision.ticketId } : {} }
+      } catch (error) {
+        const refused = error instanceof UserError ? error.code : String(error)
+        this.host.warn?.(error)
+        outcome = { received, refused }
+        if (fallback === 'drop') {
+          const text = error instanceof Error ? error.message : String(error)
+          try { this.host.engine.setAside(trigger.id, { code: 'acceptRefused', values: { text } }) } catch (failure) { this.host.warn?.(failure) }
+        }
+      }
+    }
+    if (received === 'stored') this.request()
+    return accept ? outcome : received
   }
   request(): void {
     const { health } = this.host

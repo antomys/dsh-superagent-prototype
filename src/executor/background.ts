@@ -47,8 +47,21 @@ export function subagentsFrom(service: unknown): Subagents | undefined {
   return {
     waitForChildren: parent => tree.waitForTreeWork!(parent),
     listChildren: async parentSessionId => (await tree.listDescendants?.(parentSessionId)) ?? [],
-    drainChildren: async parent => { await tree.drainDescendants?.([parent]) },
+    drainChildren: async parent => {
+      try { await tree.drainDescendants?.([parent]) } finally { reopenAdmission(service, parent) }
+    },
   }
+}
+/**
+ * DSH 0.2.2-rc.5's `drainDescendants` is a host teardown: it closes the root's admission for good ("until each exact root
+ * leaves the registry"), so every later `subagent` call of that worker fails with `subagent tree "<id>" is draining`. A
+ * worker outlives the release of its subagents, though: it takes a retry or new Input in the same Session. Once the drain
+ * ended, nothing of the tree is left to close, so admission is opened again for the worker. A host without that state
+ * (a DSH with its own `drainChildren`) has nothing to reopen.
+ */
+function reopenAdmission(service: unknown, root: Agent): void {
+  const closing = (service as { manager?: { closingRoots?: Set<Agent> } } | undefined)?.manager?.closingRoots
+  if (closing instanceof Set) closing.delete(root)
 }
 const subagentsOf = (ctx: Context): Subagents | undefined => subagentsFrom(ctx.get('subagents'))
 const running = (status: string) => status === 'running' || status === 'stopping'

@@ -21,7 +21,7 @@ const RoutingNoteSchema = z.string().trim()
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 export interface MainToolsHost {
   readonly context: Context
-  readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
+  readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'operatorMessage'> & EngineForPeople
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
@@ -193,12 +193,19 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     }),
     tool({
       name: 'orchestrator_ticket_note',
-      description: 'Tell a ticket\'s worker a fact from other work, such as what another ticket found; it grants no authority.',
+      description: 'Tell a ticket\'s worker a fact from other work, such as what another ticket found; it grants no authority. With '
+        + 'operator_message, relay the operator\'s own words from this chat verbatim instead: they count as the operator\'s comment on the '
+        + 'ticket\'s thread, so they wake or resume it and answer its pending question; refused once a person stopped it.',
       schema: z.object({
         ticket_id: z.string(),
-        text: z.string().trim().min(1).refine(text => wordCount(text) <= IM_WORDS, `At most ${IM_WORDS} words`),
-      }).strict(),
+        text: z.string().trim().min(1),
+        operator_message: z.boolean().optional(),
+      }).strict().refine(args => args.operator_message || wordCount(args.text) <= IM_WORDS, { message: `At most ${IM_WORDS} words`, path: ['text'] }),
       execute: async args => {
+        if (args.operator_message) {
+          host.engine.operatorMessage(args.ticket_id, args.text)
+          return routed(host, { reason: 'Relayed the operator\'s message to the worker', ticketId: args.ticket_id })
+        }
         host.engine.note(args.ticket_id, args.text)
         return routed(host, { reason: 'Noted for the worker', ticketId: args.ticket_id })
       },

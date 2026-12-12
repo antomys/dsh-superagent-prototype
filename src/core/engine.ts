@@ -9,6 +9,7 @@ import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets } from './tickets.ts'
+import type { Reason } from './reasons.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
@@ -149,6 +150,12 @@ export class Engine {
    */
   dismiss(decisionId: string): Decision { return this.repo.atomic(() => this.evals.dismiss(decisionId)) }
   /**
+   * Take a queued Trigger off its Thread's queue for `reason` with an `ignore` Decision, so no Eval assesses it: see `Evals.setAside`.
+   * @returns false when it is not queued.
+   * @throws UserError when the Trigger is unknown.
+   */
+  setAside(triggerId: string, reason: Reason): boolean { return this.repo.atomic(() => this.evals.setAside(triggerId, reason)) }
+  /**
    * Drop every ticket's Subscription to a Thread, until a new Decision subscribes one again.
    * @returns whether a Subscription was dropped.
    */
@@ -164,6 +171,15 @@ export class Engine {
    * @throws UserError when the ticket is unknown, has ended, or is not retryable.
    */
   retryTicket(ticketId: string, model?: WorkerModel): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId, model)) }
+  /**
+   * Set an open ticket's worker model, for `reason`, without ending its Assignment: its running worker Session switches at its
+   * next step. Emits `ticket.model`.
+   * @returns whether the model changed: the same model again changes nothing.
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  setWorkerModel(ticketId: string, model: WorkerModel, reason: string): boolean {
+    return this.repo.atomic(() => this.tickets.setModel(ticketId, model, reason))
+  }
 
   // The Executor
 
@@ -220,6 +236,11 @@ export class Engine {
    */
   note(ticketId: string, text: string): Ticket { return this.repo.atomic(() => this.tickets.note(ticketId, text)) }
   /**
+   * The operator's own message, which the main Session relays verbatim to a ticket: see `Tickets.operatorMessage`.
+   * @throws UserError when the ticket is unknown, a person stopped it, or an ended ticket's Mandate no longer revalidates.
+   */
+  operatorMessage(ticketId: string, text: string): Ticket { return this.repo.atomic(() => this.tickets.operatorMessage(ticketId, text)) }
+  /**
    * An Executor's hand-back of a message that reached its ticket but asks for more than it: see `Evals.handback`.
    * @returns whether it was queued for Eval: false while another ticket still decides it, and for one this ticket did not decide (see `Evals.handback`).
    * @throws UserError when the ticket or trigger is unknown, the trigger did not reach the ticket, or the ticket already handed it back.
@@ -259,11 +280,11 @@ export class Engine {
 /** What Sources ask and tell the Engine. */
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
 /** What the main Session asks of the Engine. */
-export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note' | 'operatorMessage'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'setWorkerModel' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply' | 'setWorkerModel'>

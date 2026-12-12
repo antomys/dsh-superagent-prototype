@@ -1,7 +1,7 @@
 /**
  * GitLab merge request tracking. GitLab cannot push events here, so a poll lists the agent account's merge requests in each
- * project, binds each one whose source branch is a ticket's to that ticket, passes its new notes to the ticket as Triggers, and
- * reports its merge or close. A note the agent account wrote while the ticket's worker was at work is that worker's own reply,
+ * project, with those an open ticket follows that another account opened (read one by one), binds each one that is a ticket's (by its branch, or as its worker reported it; see `ticketOf`) to that ticket,
+ * passes its new notes to the ticket as Triggers, and reports its merge or close. A note the agent account wrote while the ticket's worker was at work is that worker's own reply,
  * so it reaches the ticket as context and resumes nothing.
  *
  * GitLab posts no note when a merge request starts to conflict, when a review leaves threads open or when its pipeline fails,
@@ -86,10 +86,35 @@ export function ticketBranch(ticket: Pick<Ticket, 'execution'>, branch: string):
   const leaf = branch.split('/').at(-1) ?? ''
   return leaf === name || new RegExp(`^[A-Za-z][A-Za-z0-9_]*-\\d+-${escape(name)}$`).test(leaf)
 }
-/** The ticket a branch belongs to: an open one before an ended one, the newest first among each. */
-export function ticketOf(ctx: Pick<SourceContext, 'tickets'>, branch: string): Ticket | undefined {
-  const matching = ctx.tickets.list().filter(item => ticketBranch(item, branch))
-  return matching.find(item => liveTicket(item)) ?? matching[0]
+/** True when `text` names merge request `iid` of `project`: by its URL, or as `project!iid` or `<last path segment>!iid`. */
+export function namesMergeRequest(text: string, project: string, iid: number): boolean {
+  if (new RegExp(`/${escape(project)}/-/merge_requests/${iid}(?!\\d)`).test(text)) return true
+  for (const [, path] of text.matchAll(new RegExp(`(?<![\\w./-])([\\w./-]+)!${iid}(?!\\d)`, 'g'))) {
+    if (path === project || project.endsWith('/' + path)) return true
+  }
+  return false
+}
+/** The issue keys of the threads a ticket replies on, such as `PROJ-12` of `tracker:PROJ-12`. */
+const issueKeys = (ticket: Ticket): string[] =>
+  (ticket.channels ?? []).flatMap(channel => /^[^:]+:([A-Za-z][A-Za-z0-9_]*-\d+)$/.exec(channel.thread)?.[1]?.toUpperCase() ?? [])
+const one = (tickets: Ticket[]): Ticket | undefined => tickets.length === 1 ? tickets[0] : undefined
+/**
+ * The ticket a merge request belongs to. A branch named after a ticket decides, an open ticket before an ended one, the newest
+ * first among each. Without one, merge request `project!iid` is the ticket's that is already bound to it, else the single open
+ * ticket whose issue key starts the branch's last segment, else the single open ticket whose worker named it in a report, as
+ * workers do right after opening one.
+ */
+export function ticketOf(ctx: Pick<SourceContext, 'tickets'> & Partial<Pick<SourceContext, 'threads'>>, branch: string, project?: string, iid?: number): Ticket | undefined {
+  const tickets = ctx.tickets.list()
+  const matching = tickets.filter(item => ticketBranch(item, branch))
+  if (matching.length || project === undefined || iid === undefined) return matching.find(item => liveTicket(item)) ?? matching[0]
+  const thread = ctx.threads?.get(`${SOURCE}:${mergeRequestThread(project, iid)}`)
+  const bound = tickets.filter(item => thread?.subscriptions.includes(item.id) && !thread.context?.includes(item.id))
+  if (bound.length) return bound.find(item => liveTicket(item)) ?? bound[0]
+  const live = tickets.filter(item => liveTicket(item))
+  const leaf = (branch.split('/').at(-1) ?? '').toUpperCase()
+  return one(live.filter(item => issueKeys(item).some(key => leaf === key || leaf.startsWith(key + '-'))))
+    ?? one(live.filter(item => item.assignments.some(assignment => assignment.report && namesMergeRequest(assignment.report.summary, project, iid))))
 }
 /** Whether ISO time `a` is after `b`, whatever offsets they carry; an unreadable time counts as after. */
 const isAfter = (a: string, b: string): boolean => { const x = Date.parse(a), y = Date.parse(b); return Number.isNaN(x) || Number.isNaN(y) || x > y }
@@ -209,6 +234,26 @@ async function wakeOnApprovals(ctx: SourceContext, gitlab: GitlabAccount, projec
     ctx.state.set(PENDING(thread), pending.length ? pending : undefined)
   }
 }
+/**
+ * The merge requests of `project` an open ticket follows that are not among `listed`, the agent's own: those another account
+ * opened, such as one assigned to the operator that a plugin bound to its ticket, which the agent's lists never show. One list
+ * request names them by iid, with `query` (such as `updated_after` or `state`); a failed one is recorded for
+ * `approvalProblems` on each and left for the next poll.
+ */
+async function boundMergeRequests(ctx: SourceContext, project: string, listed: readonly MergeRequest[], query: string, signal?: AbortSignal): Promise<MergeRequest[]> {
+  const prefix = `${SOURCE}:${mergeRequestThread(project, 0).slice(0, -1)}`
+  const known = new Set(listed.map(mr => mr.iid))
+  const iids = [...new Set(ctx.tickets.open().flatMap(ticket => (ticket.follows ?? []).flatMap(follow => {
+    const iid = follow.thread.startsWith(prefix) && !follow.closed ? Number(follow.thread.slice(prefix.length)) : NaN
+    return Number.isInteger(iid) && !known.has(iid) ? [iid] : []
+  })))]
+  if (!iids.length || signal?.aborted) return []
+  try { return await list(ctx, MergeRequestSchema, `projects/${encode(project)}/merge_requests?${iids.map(iid => `iids[]=${iid}`).join('&')}${query}`, signal) }
+  catch (error) { for (const iid of iids) noteUnread(ctx, mergeRequestThread(project, iid), error, signal); return [] }
+}
+/** True when a ticket follows the merge request's Thread as its own, such as one a plugin bound with `own`. */
+const ownedByTicket = (ctx: SourceContext, thread: string): boolean => ctx.tickets.open()
+  .some(ticket => ticket.follows?.some(follow => follow.thread === `${SOURCE}:${thread}` && follow.own && !follow.closed))
 /** Drops a merge request from the tracked open ones. */
 function untrack(ctx: SourceContext, thread: string): void {
   const open = ctx.state.get(OPEN) ?? []
@@ -216,7 +261,8 @@ function untrack(ctx: SourceContext, thread: string): void {
 }
 
 /**
- * One poll of one project: the agent's merge requests updated since `since`. Each one on a ticket's branch binds to that ticket
+ * One poll of one project: the agent's merge requests updated since `since`, and those an open ticket follows that the agent did
+ * not author (see `boundMergeRequests`), when updated since then. Each one that is a ticket's binds to that ticket
  * (an ended ticket only subscribes), passes its new notes, and reports its merge or close. Notes are passed on from `since`,
  * which trails the previous poll, so none written before a merge request was first polled is lost; on the `first` poll,
  * which looks back a long way, from now, so history does not resume tickets.
@@ -225,10 +271,11 @@ function untrack(ctx: SourceContext, thread: string): void {
 export async function pollProject(ctx: SourceContext, gitlab: GitlabAccount, project: string, since: string, signal?: AbortSignal, first = false): Promise<number> {
   const mrs = await list(ctx, MergeRequestSchema, `projects/${encode(project)}/merge_requests?author_username=${encodeURIComponent(gitlab.login)}` +
     `&updated_after=${encodeURIComponent(since)}&order_by=updated_at`, signal)
+  mrs.push(...await boundMergeRequests(ctx, project, mrs, `&updated_after=${encodeURIComponent(since)}`, signal))
   let passed = 0
   for (const mr of mrs) {
     if (signal?.aborted) break
-    const ticket = ticketOf(ctx, mr.source_branch)
+    const ticket = ticketOf(ctx, mr.source_branch, project, mr.iid)
     if (!ticket) continue
     const thread = mergeRequestThread(project, mr.iid)
     // A person stopped the ticket: its merge request is no longer tracked, so polling can pause.
@@ -289,7 +336,7 @@ export function healthTrigger(project: string, mr: MergeRequestDetail, problems:
     'Standing order from the operator: fix what blocks your merge requests without waiting to be asked. Rebase onto the ' +
     'target branch and resolve conflicts; read every unresolved thread, fix what is actionable or reply with the reason, and ' +
     'resolve it; fix a failed pipeline, or rerun it when the failure is unrelated and say so. Then confirm GitLab shows the merge ' +
-    'request mergeable and report. Never merge, approve or enable auto-merge. If this merge request is not yours to fix, say why ' +
+    'request mergeable and report. Merge only under your merge criteria; never approve. If this merge request is not yours to fix, say why ' +
     'and do nothing.'
   return { id: key('gitlab-health', thread, problems.join('|'), mr.sha ?? ''), source: SOURCE,
     threads: [{ source: SOURCE, id: thread }], actor: { source: SOURCE, id: 'mr-watch' }, human: true, at, text, url: mr.web_url,
@@ -322,8 +369,9 @@ async function unlisted(ctx: SourceContext, gitlab: GitlabAccount, tracked: stri
   return kept
 }
 /**
- * Lists the agent's open merge requests in every project, at most every `HEALTH_EVERY_MS`, and hands a new problem state of
- * each one on a ticket's branch to that ticket. It lists them afresh rather than relying on the poll, which only sees merge
+ * Lists the agent's open merge requests in every project, with the open ones its open tickets follow (see `boundMergeRequests`),
+ * at most every `HEALTH_EVERY_MS`, and hands a new problem state of each one that is a ticket's to that ticket, when it is the
+ * agent's own or one the ticket follows as its own. It lists them afresh rather than relying on the poll, which only sees merge
  * requests updated since the last one, while a merge request starts to conflict without being updated. A complete sweep
  * also sets the tracked open merge requests to those it found, so one closed or stopped unseen does not keep polling going.
  * @returns how many merge requests it handed over.
@@ -337,9 +385,10 @@ export async function checkMergeRequests(ctx: SourceContext, gitlab: GitlabAccou
     if (signal?.aborted) break
     const open = await list(ctx, MergeRequestSchema, `projects/${encode(project)}/merge_requests?author_username=${encodeURIComponent(gitlab.login)}` +
       '&state=opened', signal)
+    open.push(...await boundMergeRequests(ctx, project, open, '&state=opened', signal))
     for (const item of open) {
       if (signal?.aborted) break
-      const ticket = ticketOf(ctx, item.source_branch)
+      const ticket = ticketOf(ctx, item.source_branch, project, item.iid)
       if (!ticket) continue
       const thread = mergeRequestThread(project, item.iid)
       const stopped = ticket.ended?.by === 'human'
@@ -348,7 +397,8 @@ export async function checkMergeRequests(ctx: SourceContext, gitlab: GitlabAccou
       const ref = { source: SOURCE, id: thread }
       if (!stopped && !ctx.threads.get(`${SOURCE}:${thread}`)?.subscriptions.includes(ticket.id)) ctx.tickets.bindThread(ticket.id, ref, true)
       await wakeOnApprovals(ctx, gitlab, project, item, signal)
-      if (stopped) continue
+      // The standing order to fix what blocks a merge request is for the agent's own and those a ticket follows as its own.
+      if (stopped || (item.author.username.toLowerCase() !== gitlab.login.toLowerCase() && !ownedByTicket(ctx, thread))) continue
       const mr = await json(ctx, MergeRequestDetailSchema, `projects/${encode(project)}/merge_requests/${item.iid}?with_merge_status_recheck=true`, signal)
       const problems = mergeRequestProblems(mr)
       if (!problems.length) { ctx.state.set(HEALTH(thread), ''); continue }

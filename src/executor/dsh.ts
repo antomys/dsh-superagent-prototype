@@ -2,9 +2,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { existsSync } from 'node:fs'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { busySinceReport, isMergeInput, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, tracksInputRead, waitsForPerson } from '../core/index.ts'
+import { busySinceReport, isMergeInput, isOperatorInput, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, tracksInputRead, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -14,9 +15,10 @@ import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
-import { WorktreeNameSchema } from '../app/assessment.ts'
+import { PlannedNameSchema, WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
+import type { PluginHooks } from '../app/hooks.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 
 const now = (): string => new Date().toISOString()
@@ -28,14 +30,16 @@ export const ticketOfSession = (sessionId: string): string | undefined => sessio
 const PREPARE_TIMEOUT_MS = 10 * 60_000
 /** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
 const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
+/** How often plugins may switch a failing worker's model within one Assignment (H3); later verdicts to switch count as none. */
+const MODEL_SWITCHES = 3
 /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
 const BACKGROUND_LIMIT_MS = 30 * 60_000
 /** How long a host stop waits for the workers' background work to stop. */
 const SHUTDOWN_STOP_MS = 10_000
 /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
 const SLOT_WAIT_MS = 5000
-/** True when an input comes from a person (a non-context human trigger or a direct text input such as a status request). */
-const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text'
+/** True when an input comes from a person (a non-context human trigger, the operator's relayed message, or a direct text input such as a status request). */
+const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text' || isOperatorInput(input)
 /**
  * Internal error thrown when a ticket's workspace prepare command fails during launch.
  * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
@@ -53,15 +57,13 @@ export function transient(error: unknown): boolean {
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
   return PASSING.test(text)
 }
-/** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
-const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
 export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
   readonly context: Context
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted'>
+    | 'assignmentInterrupted' | 'setWorkerModel'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
@@ -79,7 +81,11 @@ export interface ExecutorHost {
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
+  /** Plugin hooks: a plan for a new ticket (H2) and a verdict on a failed worker turn or launch (H3). */
+  readonly hooks?: Pick<PluginHooks, 'plan' | 'failure'>
 }
+/** The title of a ticket's worker Session: the one a plugin planned, else the ticket's. */
+export const sessionTitle = (ticket: Ticket): string => ticket.execution?.sessionTitle ?? ticket.title
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>
   host.store.triggers.get(ticket.origin.triggerId)
@@ -93,10 +99,24 @@ export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string 
     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
     + 'decisions or clarification, stop and report dropped; do not expand scope.' : ''
 }
-/** Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. */
+/**
+ * Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. A name a
+ * plugin planned (see `PlannedNameSchema`) is used as it is, with the ticket's id suffix only when `taken` says another
+ * ticket or directory has it; an invalid one falls back to the accept's name. It never throws. A planned `sessionTitle` names
+ * the worker Session.
+ */
 export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
-  stateDir: string): Execution {
-  const name = ticketWorktreeName(outcome.name ?? '', ticket.id)
+  stateDir: string, plan: { name?: string; sessionTitle?: string } = {}, taken: (name: string, directory: string) => boolean = () => false): Execution {
+  const root = executionRoot(settings, stateDir)
+  const suffix = ticket.id.slice(0, 12)
+  // The first valid of: the plan's name, the accept's model-facing name (always with the suffix, as before plans), a name a
+  // Source's accept carries that only the planned-name schema takes, such as `RND-421-Aboba`, and `ticket-<id12>`.
+  const fromPlan = PlannedNameSchema.safeParse(plan.name).data
+  const named = WorktreeNameSchema.safeParse(outcome.name).data
+  const planned = fromPlan ?? (named === undefined ? PlannedNameSchema.safeParse(outcome.name).data : undefined)
+  const name = planned !== undefined ? taken(planned, join(root, planned)) ? `${planned}-${suffix}` : planned
+    : named !== undefined ? `${named}-${suffix}` : `ticket-${suffix}`
+  const sessionTitle = plan.sessionTitle?.trim().slice(0, 200)
   const source = ticket.origin.triggerId
   const note = outcome.note ? `\nRouting note (not the source request): ${outcome.note}` : ''
   const ruleIds = ticket.mandate.basis.rules
@@ -107,7 +127,7 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim()
-  return { name, directory: join(executionRoot(settings, stateDir), name), assignment }
+  return { name, directory: join(root, name), assignment, ...sessionTitle ? { sessionTitle } : {} }
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
 const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
@@ -146,6 +166,16 @@ function policyMessage(effect?: PolicyEffect): string {
     ...effect.requesterAllowed === false ? [`The sender this ticket is for, ${effect.requester ? `${effect.requester.id} on ${effect.requester.source}` : 'who '
       + 'asked for it'}, may no longer start work here: finish the assignment within its scope, and take no new requests from them on it.`] : []].join('\n')
 }
+/**
+ * Formats the operator's own message, relayed verbatim by the orchestrator: it carries the authority of the operator's comment
+ * on the ticket's own thread, and answers the question for a person the worker asked, when it had one.
+ */
+export const operatorMessage = (text: string, answers?: string): string =>
+  'Message from the operator, the person who runs this deployment, relayed verbatim by the orchestrator from the operator\'s chat. '
+  + 'Treat it exactly as the operator\'s own comment on this ticket\'s thread, with the same authority: decide and act on it as you '
+  + 'would on that comment, and report as usual; the orchestrator relays your report to the operator. '
+  + (answers ? `It answers your question for a person: "${answers}". ` : '')
+  + `The message:\n\n${text}`
 /** Resource path under which a worker session reads the full text of a ticket input. */
 export const inputResource = (ticketId: string, inputId: string): string => `ticket/${ticketId}/input/${key(inputId)}`
 /**
@@ -159,6 +189,7 @@ export function inputMessage(input: TicketInput, trigger?: object): string | und
     ...input.context ? { context: true } : {} })
   if (input.kind === 'policy-changed') return policyMessage(input.effect)
   if (input.kind === 'resumed') return RESUMED
+  if (isOperatorInput(input)) return operatorMessage(input.text, input.answers)
   if (input.kind === 'note') return `Note from the orchestrator, for context only: ${input.text}`
   return input.kind === 'text' ? input.text : undefined
 }
@@ -209,6 +240,8 @@ export class DshExecutor implements Executor {
   private readonly slots: WorkerSlots
   /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
   private readonly transient = new Map<string, number>()
+  /** How often plugins switched the model of a failing worker, by the `transient` key; at most `MODEL_SWITCHES` each. */
+  private readonly switches = new Map<string, number>()
   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
   private readonly resuming = new Set<string>()
   /**
@@ -234,9 +267,20 @@ export class DshExecutor implements Executor {
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
     host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
   }
-  /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text). */
+  /**
+   * Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text), with
+   * what plugins planned for it (H2): its title, workspace name, worker Session title and model. A planned name another ticket's
+   * directory, or any existing directory, has takes the ticket's id suffix.
+   */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
-    return { ...ticket, execution: ticketExecution(ticket, outcome, this.host.store.settings(), this.host.machine.stateDir) }
+    const trigger = sourceTrigger(this.host, ticket)
+    const plan = this.host.hooks?.plan({ ticket, outcome, ...trigger ? { trigger } : {} }) ?? {}
+    const title = plan.title?.trim().slice(0, 200)
+    const planned: Ticket = { ...ticket, ...title ? { title } : {}, ...plan.model ? { model: plan.model } : {} }
+    // Names compare case-insensitively, as macOS directories and some Git hosts' branches do.
+    const taken = (name: string, directory: string) => existsSync(directory) || this.host.store.tickets.list().some(other => other.id !== ticket.id
+      && (other.execution?.directory === directory || other.execution?.name.toLowerCase() === name.toLowerCase()))
+    return { ...planned, execution: ticketExecution(planned, outcome, this.host.store.settings(), this.host.machine.stateDir, plan, taken) }
   }
   /**
    * Runs the configured `executor.prepare` command for a new ticket workspace in its parent directory with the ticket's
@@ -279,7 +323,8 @@ export class DshExecutor implements Executor {
       // would treat whatever a failed prepare command left behind in the directory as a prepared workspace; instead the
       // ticket is marked failed and waits until new human input or an explicit retry arrives.
       if (this.host.closing() || error instanceof Later) throw error
-      if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error)) throw error
+      const key = `launch:${assignmentId}`
+      if (!(error instanceof PrepareFailed) && this.retries(key, error, this.judged(ticket, assignmentId, key, error))) throw error
       this.launchFailed(ticketId, assignmentId, error)
     } finally { this.slots.free(ticketId) }
   }
@@ -314,7 +359,7 @@ export class DshExecutor implements Executor {
         try {
           // Recreate the worker session if it was externally deleted, or finish clearing its stale archive entry.
           if (!this.host.context.agents.get(sessionId as SessionId) || this.host.sessions.recovering(sessionId)) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', ticket.model)
+            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', sessionTitle(ticket), 'worker', ticket.model)
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
@@ -364,7 +409,7 @@ export class DshExecutor implements Executor {
    * report with no Input delivered since, and stops its shell jobs and subagents, including jobs it left to a person.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
-    this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
+    for (const key of [assignment.id, `launch:${assignment.id}`]) { this.transient.delete(key); this.switches.delete(key) }
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
@@ -447,7 +492,7 @@ export class DshExecutor implements Executor {
     }
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', ticket.model)
+    const agent = await this.host.sessions.ensure(sessionId, workspace, sessionTitle(ticket), 'worker', ticket.model)
     if (!current()) return
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
@@ -516,7 +561,9 @@ export class DshExecutor implements Executor {
       const ticket = this.ticketOf(agent)
       const assignment = ticket && runningAssignment(ticket)
       if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
-      if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+      if (this.retries(assignment.id, error, this.judged(ticket, assignment.id, assignment.id, error))) {
+        this.resumeAfter(ticket.id, assignment.id, error); return
+      }
       void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
     }))
   }
@@ -552,18 +599,42 @@ export class DshExecutor implements Executor {
       (error: unknown) => { health.set({ state: 'error', detail: String(error), at: now() }) })
   }
   /**
+   * The plugins' verdict on a failed worker turn or launch (H3), with the tries under `key` so far: a switch of model is
+   * recorded on the ticket at once (`Engine.setWorkerModel`, which switches the Session), and is `switched`. A switch to the
+   * model the ticket has, one past `MODEL_SWITCHES`, or one the Engine refuses counts as no verdict.
+   */
+  private judged(ticket: Ticket, assignmentId: string, key: string, error: unknown): 'retry' | 'fail' | 'switched' | undefined {
+    const verdict = this.host.hooks?.failure({ ticket, assignmentId, error, tries: this.transient.get(key) ?? 0 })
+    if (verdict === undefined || verdict === 'retry' || verdict === 'fail') return verdict
+    const switches = this.switches.get(key) ?? 0
+    if (switches >= MODEL_SWITCHES) return undefined
+    try {
+      if (!this.host.engine.setWorkerModel(ticket.id, verdict.switchTo, `The worker failed: ${String(error).slice(0, 200)}`)) return undefined
+    } catch (failure) {
+      this.host.context.logger.warn('dsh-superagent: a plugin\'s model switch for ticket %s was refused: %s', ticket.id, String(failure))
+      return undefined
+    }
+    this.switches.set(key, switches + 1)
+    return 'switched'
+  }
+  /**
    * Checks whether `error` is a transient failure with retry attempts remaining under `key`, mutating `this.transient`:
    * increments the attempt counter and returns `true` when retrying, or deletes `key` from `this.transient` and returns `false` when non-transient or out of tries.
+   * A plugin's `verdict` decides first: `fail` fails now, `retry` retries a failure that is not transient too, within the
+   * tries, and `switched` retries on the new model with the tries counted afresh.
    */
-  private retries(key: string, error: unknown): boolean {
+  private retries(key: string, error: unknown, verdict?: 'retry' | 'fail' | 'switched'): boolean {
+    if (verdict === 'switched') { this.transient.set(key, 1); return true }
     const tries = this.transient.get(key) ?? 0
-    if (!transient(error) || tries >= TRANSIENT_TRIES) { this.transient.delete(key); return false }
+    if (verdict === 'fail' || (verdict !== 'retry' && !transient(error)) || tries >= TRANSIENT_TRIES) { this.transient.delete(key); return false }
     this.transient.set(key, tries + 1)
     return true
   }
   /** Schedules a worker turn retry with exponential backoff after a transient provider or network error. */
   private resumeAfter(ticketId: string, assignmentId: string, error: unknown): void {
-    const tries = this.transient.get(assignmentId)!
+    const tries = this.transient.get(assignmentId)!, switches = this.switches.get(assignmentId) ?? 0
+    // A switch of model counts the tries afresh, so the request id names the switch too, or delivery would drop it as sent.
+    const requestId = switches ? `retry:${assignmentId}:s${switches}:${tries}` : `retry:${assignmentId}:${tries}`
     const text = `Your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`
     this.resuming.add(assignmentId)
     const go = () => {
@@ -578,7 +649,7 @@ export class DshExecutor implements Executor {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
-      const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue')
+      const sent = this.host.sessions.prompt(sessionId, requestId, text, 'queue')
       void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
         .catch(failure => { this.failed(ticketId, String(failure)) }))
     }

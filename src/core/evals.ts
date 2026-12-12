@@ -187,6 +187,21 @@ export class Evals extends EnginePart {
     return this.handBack(ticketId, this.repo.triggers.get(triggerId)!, reason)
   }
   /**
+   * Take a queued Trigger off its Thread's queue with an `ignore` Decision for `reason`, before any Eval holds it, such as one
+   * its Source accepted and the gate refused.
+   * @returns false when it is not queued, such as while an Eval holds it.
+   * @throws UserError when the Trigger is unknown.
+   */
+  setAside(triggerId: string, reason: Reason): boolean {
+    const trigger = this.repo.triggers.get(triggerId)
+    if (!trigger) throw new UserError('unknownTrigger')
+    const thread = this.repo.threads.get(threadKey(trigger.threads[0]!))
+    if (!thread?.pending.includes(triggerId)) return false
+    this.ignore(thread, [triggerId], [reason], this.policy(), this.now())
+    this.repo.threads.save(thread)
+    return true
+  }
+  /**
    * Marks an `unavailable` Decision dismissed so the overview lists it no more.
    * @throws UserError when the Decision is unknown or not `unavailable`.
    */

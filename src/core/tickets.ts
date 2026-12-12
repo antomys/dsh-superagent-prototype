@@ -1,7 +1,7 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { isMergeInput, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, tracksInputRead, unreadMergeIds, waitsForPerson } from './model.ts'
+import { isMergeInput, isOperatorInput, latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, tracksInputRead, unreadMergeIds, waitsForPerson } from './model.ts'
 import type { WorkerModel } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
@@ -12,7 +12,7 @@ import { canRetry } from './stage.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
 /** Whether an Input is a message no person wrote, such as CI's, a bot's, or the main Session's note. */
-export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human)
+export const automatic = (input: TicketInput | undefined): boolean => (input?.kind === 'note' && !input.operator) || (input?.kind === 'trigger' && !input.human)
 /**
  * Whether a ticket's worker read a Trigger Input before `until`, its latest report or turn end: its Session took the message
  * into a step before then. One delivered before reads were recorded counts as read once it reached the worker by then.
@@ -180,6 +180,7 @@ export class Tickets extends EnginePart {
     const ticket = this.require(ticketId)
     const latest = latestAssignment(ticket)
     if (!canRetry(ticket) || !latest) throw new UserError('notRetryable')
+    const changed = !!model && JSON.stringify(model) !== JSON.stringify(ticket.model)
     if (model) ticket.model = model
     this.endAssignment(ticket, latest, 'retried')
     this.requeueUntaken(ticket, latest)
@@ -188,7 +189,24 @@ export class Tickets extends EnginePart {
     this.repo.tickets.save(ticket)
     this.options.executor.stop(ticket, latest, 'retried')
     this.options.executor.start(ticket, assignment)
+    if (changed) this.emit('ticket.model', { ticketId, model: model!, reason: 'retried' })
+    this.emit('ticket.retried', { ticketId, assignmentId: assignment.id, ...model ? { model } : {} })
     return ticket
+  }
+  /**
+   * Set an open ticket's worker model without ending its Assignment: the running worker switches at its next step, and any
+   * later Session start uses it (see `Sessions.ensure`).
+   * @returns whether the model changed: the same model again changes nothing.
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  setModel(ticketId: string, model: WorkerModel, reason: string): boolean {
+    const ticket = this.require(ticketId)
+    if (!liveTicket(ticket)) throw new UserError('ticketEnded')
+    if (JSON.stringify(ticket.model) === JSON.stringify(model)) return false
+    ticket.model = model; ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+    this.emit('ticket.model', { ticketId, model, reason })
+    return true
   }
   /**
    * Drops a ticket's Subscription to a Thread its worker found unrelated, and hands back, with `reason`, the person's messages there that the ticket decides.
@@ -267,18 +285,21 @@ export class Tickets extends EnginePart {
     const policy = this.policy()
     if (policy.paused) return
     if (!policy.revalidate(ticket.mandate)) { this.refuse(ticket); return }
-    // Only a human's message resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
-    const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => input?.kind === 'trigger' && input.human)
-    if (first?.kind !== 'trigger') return
+    // Only a person's message, the operator's included, resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
+    const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id))
+      .find(input => (input?.kind === 'trigger' && input.human) || isOperatorInput(input))
+    if (!first) return
+    const triggerId = first.kind === 'trigger' ? first.triggerId : undefined
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
     const assignment = this.newAssignment(ticket)
     // Prepend the resumed marker so it is delivered ahead of the waiting messages.
-    const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }
+    const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', triggerId ?? first.id), kind: 'resumed', ...triggerId ? { triggerId } : {}, at }
     ticket.inputs.push(resumed); ticket.undelivered.unshift(resumed.id)
     this.repo.tickets.save(ticket)
     this.options.executor.start(ticket, assignment)
-    this.emit('ticket.resumed', { ticketId, triggerId: first.triggerId })
+    // The main Session sent the operator's message itself, so only a person's message on a Thread is news to it.
+    if (triggerId) this.emit('ticket.resumed', { ticketId, triggerId })
   }
   /** The Triggers of a ticket's trigger Inputs, or of those of them whose Input ids are `ids`. */
   private triggersOf(ticket: Ticket, ids?: readonly string[]): Trigger[] {
@@ -410,6 +431,22 @@ export class Tickets extends EnginePart {
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
     const at = this.now()
     this.addInput(ticket, { id: key('input', ticketId, 'note', at, text), kind: 'note', text, at })
+    return this.require(ticketId)
+  }
+  /**
+   * Give a ticket's Executor the operator's own message, relayed verbatim by the main Session. It counts as the operator's
+   * message on the ticket's own Thread: it starts a turn on an idle worker, lifts a wait for a person, answers the ticket's
+   * question for a person (`answers`), and resumes an ended ticket as a person's message does (see `wake`).
+   * @throws UserError when the ticket is unknown, a person stopped it, or an ended ticket's Mandate no longer revalidates.
+   */
+  operatorMessage(ticketId: string, text: string): Ticket {
+    const ticket = this.require(ticketId)
+    if (ticket.ended?.by === 'human') throw new UserError('ticketStopped')
+    if (!liveTicket(ticket) && !this.policy().revalidate(ticket.mandate)) throw new UserError('mandateRevoked')
+    const at = this.now()
+    this.addInput(ticket, { id: key('input', ticketId, 'operator', at, text), kind: 'note', operator: true, text, at,
+      ...ticket.attention ? { answers: ticket.attention.question } : {} })
+    this.wake(ticketId)
     return this.require(ticketId)
   }
   /**

@@ -207,6 +207,18 @@ it('shows a Source\'s health in the interface language, and a diagnostic as repo
   expect(feishu.querySelector('.dt-mono')?.textContent).toBe('socket closed')
 })
 
+it('offers to poll a failing Source at once, and only a Source that can', async () => {
+  server.health = { github: { state: 'error', detail: '3 consecutive failed polls; last: EOF', code: 'pollFailures', values: { count: '3',
+    error: 'EOF' } } }
+  await mount()
+  await click(zh['tab.source'])
+  // Feishu is failing too, but cannot be polled on demand.
+  expect(all('.dt-row button').filter(button => button.textContent === zh.sourceRetry)).toHaveLength(1)
+  await click(zh.sourceRetry)
+  expect(server.retried).toEqual(['github'])
+  expect([...document.querySelectorAll('.dt-toast')].at(-1)?.textContent).toBe('正在重试 GitHub…')
+})
+
 it('shows a refused Source save with the output of the tool that failed on its own line', async () => {
   await mount()
   await click(zh['tab.source'])

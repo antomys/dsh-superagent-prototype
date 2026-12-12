@@ -109,7 +109,7 @@ export function commentTrigger(issue: Issue, comment: Comment, human: boolean, c
 }
 
 /** The Jira kind, bound to the Atlassian tools and to the Source's state for remembering sent comments. */
-export function jiraKind(call: ReturnType<typeof atlassianCaller>, state: () => SourceContext | undefined): SourceKind<JiraConfig> {
+export function jiraKind(call: ReturnType<typeof atlassianCaller>, state: () => SourceContext | undefined, retry: () => void = () => {}): SourceKind<JiraConfig> {
   const config = (): JiraConfig | undefined => state()?.config<JiraConfig>(SOURCE)
   const readIssue = async (issueKey: string, signal?: AbortSignal): Promise<Issue> => {
     const current = config()
@@ -132,6 +132,7 @@ export function jiraKind(call: ReturnType<typeof atlassianCaller>, state: () => 
       { key: 'failuresBeforeError', type: 'number', advanced: true, min: 1, max: 20, label: { zh: '连续失败几次后报告异常', en: 'Failed polls before reporting an error' } },
     ],
     health: ['jira'],
+    retry,
     scope: () => ({ listened: true, observed: false }),
     channel: {
       async send(_host, message: OutboundMessage) {
@@ -360,14 +361,15 @@ export const inject = ['orchestrator', 'tools']
 export function apply(ctx: Context): void {
   const call = atlassianCaller(ctx.tools as unknown as ToolRegistry)
   let source: SourceContext | undefined
-  const kind = jiraKind(call, () => source)
+  let wake: Wake | undefined
+  const kind = jiraKind(call, () => source, () => { wake?.trigger() })
   ctx.effect(() => ctx.orchestrator.sources.register(kind), 'jira: source kind')
   ctx.effect(() => {
     source = sourceContext(ctx.orchestrator, kind)
     const controller = new AbortController()
-    const wake = new Wake(), webhook = webhookManager(() => { wake.trigger() })
-    const running = watch(source, call, controller.signal, wake, webhook)
+    const current = wake = new Wake(), webhook = webhookManager(() => { current.trigger() })
+    const running = watch(source, call, controller.signal, current, webhook)
       .catch((error: unknown) => { source?.report('jira', { state: 'error', detail: String(error) }) })
-    return async () => { controller.abort(); await running; await webhook.close() }
+    return async () => { controller.abort(); wake = undefined; await running; await webhook.close() }
   })
 }

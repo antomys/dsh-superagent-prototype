@@ -93,6 +93,22 @@ it('uses DSH 0.2.2-rc.5\'s tree operations when the host has no waitForChildren,
   expect(ctx).toBeDefined()
 })
 
+it('opens the worker\'s subagent tree to new subagents again after releasing them, as it takes later Input in the same Session', async () => {
+  const { agent, jobs } = setup(async () => false)
+  const closingRoots = new Set<Agent>()
+  const tree = {
+    manager: { closingRoots },
+    waitForTreeWork: async () => false,
+    listDescendants: async () => [{ id: 'child-1' }],
+    drainDescendants: vi.fn(async (roots: readonly Agent[]) => { for (const root of roots) closingRoots.add(root) }),
+  }
+  const services: Record<string, unknown> = { jobs: jobs.service, subagents: tree }
+  const treeCtx = { get: (name: string) => services[name], agents: { get: () => agent } } as unknown as Context
+  await stopSubagents(treeCtx, agent)
+  expect(tree.drainDescendants).toHaveBeenCalledWith([agent])
+  expect(closingRoots.has(agent)).toBe(false)
+})
+
 it('keeps a host that has the older operations as it is, and has nothing for one with neither', () => {
   const older = { waitForChildren: async () => false, listChildren: async () => [], drainChildren: async () => {} }
   expect(subagentsFrom(older)).toBe(older)
